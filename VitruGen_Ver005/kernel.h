@@ -6,6 +6,17 @@
 #include "params_kernel.cuh"
 
 struct cudaGraphicsResource;
+
+// Device arrays use original particle slots. The host supplies the two policy
+// constants so the kernel does not need the editor's ParticleSystem header.
+struct ParticleCollisionFilter {
+    const unsigned int* entityID;
+    const unsigned int* type;
+    const unsigned int* active;
+    unsigned int unassignedEntity;
+    unsigned int projectileType;
+};
+
 // -----------------------------------------------------------------------------
 // VOLUME BOUNDARY SENSOR FACE ORDER
 // -----------------------------------------------------------------------------
@@ -75,7 +86,8 @@ extern "C" {
 
     void collide(float* newVel, float* sortedPos, float* sortedVel, unsigned int* gridParticleIndex,
         unsigned int* cellStart, unsigned int* cellEnd,
-        unsigned int numParticles, unsigned int numCells);
+        unsigned int numParticles, unsigned int numCells,
+        ParticleCollisionFilter filter);
 
     void sortParticles(unsigned int* dGridParticleHash, unsigned int* dGridParticleIndex, unsigned int numParticles);
     ///-----------------------------------------------------------------------------------------

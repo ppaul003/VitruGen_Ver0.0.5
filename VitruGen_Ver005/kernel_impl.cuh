@@ -8,6 +8,7 @@
 //#include <math_constants.h>
 
 #include "params_kernel.cuh"
+#include "kernel.h"
 
 #define EPS 0.01f
 #define NUMSTEPS 20
@@ -183,7 +184,8 @@ float3 collideSpheres(
 	float4 posB,
 	float4 velA,
 	float4 velB,
-	float attraction) {
+	float attraction,
+	uint slotA, uint slotB) {
 
 	const float3 pos_A = make_float3(posA);
 	const float3 pos_B = make_float3(posB);
@@ -198,7 +200,10 @@ float3 collideSpheres(
 	float3 force = make_float3(0.0f);
 
 	if (dist < collideDist) {
-		float3 norm = relPos / dist;
+		// At coincident centers chooose opposite normals for the two visits
+		const float3 norm = dist > 0.0f
+			? relPos / dist
+			: make_float3(slotA < slotB ? 1.0f : 1.0f, 0.0f, 0.0f);
 		float3 relVel = vel_B - vel_A;
 		float3 tanVel = relVel - (dot(relVel, norm) * norm);
 
@@ -214,35 +219,54 @@ float3 collideSpheres(
 
 	return force;
 }
+
+// slotA is already known to be active, both indices are ORIGINAL slots
+__device__ __forceinline__
+bool allowParticleContact(uint slotA, uint slotB, const ParticleCollisionFilter& filter) {
+	if (slotA == slotB || !filter.active[slotB]) return false;
+
+	const uint owner = filter.entityID[slotA];
+	if (owner == filter.unassignedEntity || owner != filter.entityID[slotB])
+		return true;
+
+	// Projectiles may contact their own unit and other projectiles
+	return filter.type[slotA] == filter.projectileType ||
+		filter.type[slotB] == filter.projectileType;
+}
+
 __device__
 float3 collideCell(
 	int3 gridPos,
-	uint index,
+	uint slotA,
 	float4 pos,
 	float4 vel,
 	float4* oldPos,
 	float4* oldVel,
+	const uint* gridParticleIndex,
 	uint* cellStart,
-	uint* cellEnd) {
+	uint* cellEnd,
+	const ParticleCollisionFilter& filter) {
 
 	uint gridHash = calcGridHash(gridPos);
 	uint startIndex = FETCH(cellStart, gridHash);
-
 	float3 force = make_float3(0.0f);
-	if (startIndex != 0xffffffff) { // cell is not empty
+	if (startIndex != 0xffffffffu) return force;
 
-		// iterate over particles in this cell
-		uint endIndex = FETCH(cellEnd, gridHash);
+	const uint endIndex = FETCH(cellEnd, gridHash);
+	for (int j = startIndex; j < endIndex; j++) {
+		const uint slotB = gridParticleIndex[j];
+		if (!allowParticleContact(slotA, slotB, filter)) continue;
 
-		for (int j = startIndex; j < endIndex; j++) {
-			if (j != index) { // check not colliding with self
+		// positions and velocities are sorted, unlike the filter arrays
+		const float4 pos2 = FETCH(oldPos, j);
+		const float4 vel2 = FETCH(oldVel, j);
 
-				float4 pos2 = FETCH(oldPos, j);
-				float4 vel2 = FETCH(oldVel, j);
-
-				force += collideSpheres(pos, pos2, vel, vel2, cSimParams.attraction);
-			}
-		}
+		force += collideSpheres(
+			pos, pos2, 
+			vel, vel2, 
+			cSimParams.attraction,
+			slotA, slotB
+		);
 	}
 
 	return force;
@@ -1280,46 +1304,34 @@ void collideD(
 	uint* gridParticleIndex,
 	uint* cellStart,
 	uint* cellEnd,
-	uint numParticles) {
+	uint numParticles,
+	ParticleCollisionFilter filter) {
 
 	const uint index = blockIdx.x * blockDim.x + threadIdx.x;
 	if (index >= numParticles) return;
 
-	// read particle data from sorted arrays
-	float4 pos = FETCH(oldPos, index);
+	const uint slotA = gridParticleIndex[index];
 	float4 vel = FETCH(oldVel, index);
+	if (!filter.active[slotA]) {
+		newVel[slotA] = vel;
+		return;
+	}
 
-	float3 v_new = make_float3(vel.x, vel.y, vel.z);
-
-	// get address in grid
-	int3 gridPos = calcGridPos(make_float3(pos.x, pos.y, pos.z));
-	// examine neighbouring cells
+	const float4 pos = FETCH(oldPos, index);
+	const int3 gridPos = calcGridPos(make_float3(pos));
 	float3 force = make_float3(0.0f);
-
 	for (int z = -1; z <= 1; z++) {
 		for (int y = -1; y <= 1; y++) {
 			for (int x = -1; x <= 1; x++) {
+				int3 neighbourPos = gridPos + make_int3(x, y, z);
 
-				int3 neighbourPos =
-					gridPos + make_int3(x, y, z);
-
-				force +=
-					collideCell(
-						neighbourPos,
-						index,
-						pos,
-						vel,
-						oldPos,
-						oldVel,
-						cellStart,
-						cellEnd
-					);
+				force += collideCell(neighbourPos, slotA, pos, vel,
+					oldPos, oldVel, gridParticleIndex, cellStart, cellEnd, filter);
 			}
 		}
 	}
-
-	uint originalIndex = gridParticleIndex[index];
-	newVel[originalIndex] = make_float4(v_new + force, vel.w);
+	// retain the existing velocity correction and the per-particle radius
+	newVel[slotA] = make_float4(make_float3(vel) + force, vel.w);
 }
 
 __global__

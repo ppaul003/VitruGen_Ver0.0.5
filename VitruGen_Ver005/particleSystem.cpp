@@ -223,11 +223,16 @@ void ParticleSystem::_initialize(uint numParticles) {
 	allocateArray((void**)&m_dVel, memSize);
 	allocateArray((void**)&m_dAcc, memSize);
 
-	allocateArray((void**)&m_dMass, mSize);
-	allocateArray((void**)&m_dInvMass, mSize);
-	allocateArray((void**)&m_dEntityID, uSize);
-	allocateArray((void**)&m_dParticleType, uSize);
-	allocateArray((void**)&m_dParticleActive, uSize);
+	//allocateArray((void**)&m_dMass, mSize);
+	//allocateArray((void**)&m_dInvMass, mSize);
+	//allocateArray((void**)&m_dEntityID, uSize);
+	//allocateArray((void**)&m_dParticleType, uSize);
+	//allocateArray((void**)&m_dParticleActive, uSize);
+	checkCudaErrors(cudaMalloc(&m_dMass, mSize));
+	checkCudaErrors(cudaMalloc(&m_dInvMass, mSize));
+	checkCudaErrors(cudaMalloc(&m_dEntityID, uSize));
+	checkCudaErrors(cudaMalloc(&m_dParticleType, uSize));
+	checkCudaErrors(cudaMalloc(&m_dParticleActive, uSize));
 	resetParticleProperties(0, m_numParticles);
 
 	allocateArray((void**)&m_dSortedPos, memSize);
@@ -441,6 +446,12 @@ void ParticleSystem::update(float deltaTime) {
 			m_activeParticleCount,
 			m_numGridCells
 		);
+		
+		const ParticleCollisionFilter filter{
+			m_dEntityID, m_dParticleType, m_dParticleActive,
+			ParticleProperties3D::UnassignedEntity,
+			static_cast<uint>(ParticleType3D::Projectile)
+		};
 
 		collide(
 			m_dVel,
@@ -450,7 +461,8 @@ void ParticleSystem::update(float deltaTime) {
 			m_dCellStart,
 			m_dCellEnd,
 			m_activeParticleCount,
-			m_numGridCells
+			m_numGridCells,
+			filter
 		);
 	}
 

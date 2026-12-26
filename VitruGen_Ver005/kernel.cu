@@ -171,7 +171,9 @@ extern "C" {
 	}
 
 	void collide(float* newVel, float* sortedPos, float* sortedVel, uint* gridParticleIndex,
-		uint* cellStart, uint* cellEnd, uint numParticles, uint numCells) {
+		uint* cellStart, uint* cellEnd, uint numParticles, uint numCells,
+		ParticleCollisionFilter filter) {
+		if (numParticles == 0) return;
 
 #if USE_TEX
 		cudaBindTexture(0, oldPosTex, sortedPos, numParticles * sizeof(float4));
@@ -190,8 +192,10 @@ extern "C" {
 			gridParticleIndex,
 			cellStart,
 			cellEnd,
-			numParticles
+			numParticles,
+			filter
 			);
+		getLastCudaError("collideD launched failed");
 
 #if USE_TEX
 		cudaUnbindTexture(oldPosTex);
