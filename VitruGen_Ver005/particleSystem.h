@@ -9,6 +9,25 @@
 
 #include "params_kernel.cuh"
 
+// Phase 1: physical role is independent of the RGB display class
+enum class ParticleType3D : uint {
+	Independent = 0,
+	Body,
+	GroundContact,
+	Hardpoint,
+	Projectile
+};
+
+struct ParticleProperties3D {
+	static constexpr uint UnassignedEntity = 0xFFFFFFFFu;
+
+	float mass = 1.0f;
+	float inverseMass = 1.0f;
+	uint entityID = UnassignedEntity;
+	ParticleType3D type = ParticleType3D::Independent;
+	bool active = false;
+};
+
 struct ParticleProxy3D {
 	float4 position;
 	float4 velocity;
@@ -16,9 +35,10 @@ struct ParticleProxy3D {
 	
 	float radius = 0.0f;
 	uint objectId = 0;
-	
-	ParticleProxy3D()
-		: position(make_float4(0.0f, 0.0f, 0.0f, 1.0f)),
+	ParticleProperties3D physics;
+
+	ParticleProxy3D() : 
+		position(make_float4(0.0f, 0.0f, 0.0f, 1.0f)),
 		velocity(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
 		acceleration(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
 		radius(0.0f),
@@ -60,6 +80,11 @@ public:
 	uint getCapacity() const { return m_numParticles; }
 	uint getActiveParticleCount() const { return m_activeParticleCount; }
 	bool setActiveParticleCount(uint count);
+	// Original storage indices, including reserved slots. Only the active
+	// prefix participates in the legacy simulation. Count changes preserve
+	// authored properties. reset() and addSphere() restore slot defaults.
+	bool getParticleproperties(uint index, ParticleProperties3D& out) const;
+	bool setParticleProperties(uint index, float mass, uint entityID, ParticleType3D type);
 	unsigned int getCurrentReadBuffer() const { return m_posVbo; }
 	unsigned int getRadiiBuffer() const { return m_radVbo; }
 	unsigned int getColorBuffer() const { return m_colorVBO; }
@@ -131,6 +156,8 @@ protected:
 	
 	void _initialize(uint numParticles);
 	void _finalize();
+	void resetParticleProperties(uint start, uint count);
+	void uploadParticleProperties(uint start, uint count);
 	void initGrid(uint* size, float spacing, float jitter, uint numParticles);
 	
 protected:
@@ -151,6 +178,12 @@ protected:
 	float* m_hPos;
 	float* m_hVel;
 	float* m_hAcc;
+	// Host owns the metadata untill kernels start writing these fields
+	float* m_hMass = nullptr;
+	float* m_hInvMass = nullptr;
+	uint* m_hEntityID = nullptr;
+	uint* m_hParticleType = nullptr;
+	uint* m_hParticleActive = nullptr;
 	/// </CPU DATA> //////////////////////////////////////////////
 	
 	int m_solverIterations;
@@ -169,6 +202,13 @@ protected:
 	float* m_dPos;
 	float* m_dVel;
 	float* m_dAcc;
+	// One scalar per slot. Keep position.w (legacy N-body mass) and
+	// velocity.w (radius) unchanged for existing kernels.
+	float* m_dMass = nullptr;
+	float* m_dInvMass = nullptr;
+	uint* m_dEntityID = nullptr;
+	uint* m_dParticleType = nullptr;
+	uint* m_dParticleActive = nullptr;
 	float* m_dSortedPos;
 	float* m_dSortedVel;
 	float* m_cudaPosVBO;

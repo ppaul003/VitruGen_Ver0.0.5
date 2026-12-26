@@ -25,6 +25,17 @@
 using namespace std;
 
 namespace {
+	// Offsets and counts are scalr slots, unlike the float4 setArray path
+	template<typename T>
+	void uploadSlots(T* device, const T* host, uint start, uint count) {
+		if (count == 0) return;
+		cudaMemcpy(
+			device + start, 
+			host + start, 
+			sizeof(T) * count,
+			cudaMemcpyHostToDevice
+		);
+	}
 
 	inline float lerpColor(float a, float b, float t) {
 
@@ -184,6 +195,12 @@ void ParticleSystem::_initialize(uint numParticles) {
 	memset(m_hVel, 0, memSize);
 	memset(m_hAcc, 0, memSize);
 	
+	m_hMass = new float[m_numParticles];
+	m_hInvMass = new float[m_numParticles];
+	m_hEntityID = new uint[m_numParticles];
+	m_hParticleType = new uint[m_numParticles];
+	m_hParticleActive = new uint[m_numParticles];
+
 	m_hParticleHash = new uint[m_numParticles];
 	m_hCellStart = new uint[m_numGridCells];
 	m_hCellEnd = new uint[m_numGridCells];
@@ -205,6 +222,14 @@ void ParticleSystem::_initialize(uint numParticles) {
 	
 	allocateArray((void**)&m_dVel, memSize);
 	allocateArray((void**)&m_dAcc, memSize);
+
+	allocateArray((void**)&m_dMass, mSize);
+	allocateArray((void**)&m_dInvMass, mSize);
+	allocateArray((void**)&m_dEntityID, uSize);
+	allocateArray((void**)&m_dParticleType, uSize);
+	allocateArray((void**)&m_dParticleActive, uSize);
+	resetParticleProperties(0, m_numParticles);
+
 	allocateArray((void**)&m_dSortedPos, memSize);
 	allocateArray((void**)&m_dSortedVel, memSize);
 	allocateArray((void**)&m_dGridParticleHash, uSize);
@@ -245,6 +270,11 @@ void ParticleSystem::_finalize() {
 	delete[] m_hPos;
 	delete[] m_hVel;
 	delete[] m_hAcc;
+	delete[] m_hMass;
+	delete[] m_hInvMass;
+	delete[] m_hEntityID;
+	delete[] m_hParticleType;
+	delete[] m_hParticleActive;
 	delete[] m_hParticleHash;
 	delete[] m_hCellStart;
 	delete[] m_hCellEnd;
@@ -252,6 +282,11 @@ void ParticleSystem::_finalize() {
 
 	freeArray(m_dVel);
 	freeArray(m_dAcc);
+	freeArray(m_dMass);
+	freeArray(m_dInvMass);
+	freeArray(m_dEntityID);
+	freeArray(m_dParticleType);
+	freeArray(m_dParticleActive);
 	freeArray(m_dSortedPos);
 	freeArray(m_dSortedVel);
 	freeArray(m_dGridParticleHash);
@@ -288,8 +323,69 @@ void ParticleSystem::setSimulationDomain(float boxSize) {
 		);
 }
 
+void ParticleSystem::uploadParticleProperties(uint start, uint count) {
+	assert(start <= m_numParticles && count <= m_numParticles - start);
+	uploadSlots(m_dMass, m_hMass, start, count);
+	uploadSlots(m_dInvMass, m_hInvMass, start, count);
+	uploadSlots(m_dEntityID, m_hEntityID, start, count);
+	uploadSlots(m_dParticleType, m_hParticleType, start, count);
+	uploadSlots(m_dParticleActive, m_hParticleActive, start, count);
+}
+
+void ParticleSystem::resetParticleProperties(uint start, uint count) {
+	assert(start <= m_numParticles && count <= m_numParticles - start);
+	const ParticleProperties3D defaults{};
+	for (uint i = start; i < start + count; i++) {
+		m_hMass[i] = defaults.mass;
+		m_hInvMass[i] = defaults.inverseMass;
+		m_hEntityID[i] = defaults.entityID;
+		m_hParticleType[i] = static_cast<uint>(defaults.type);
+		m_hParticleActive[i] =
+			i < m_activeParticleCount
+			? 1u
+			: 0u;
+	}
+	uploadParticleProperties(start, count);
+}
+
+bool ParticleSystem::getParticleproperties(uint index, ParticleProperties3D& out) const {
+	if (!m_bInitialized || index >= m_numParticles) return false;
+	out.mass = m_hMass[index];
+	out.inverseMass = m_hInvMass[index];
+	out.entityID = m_hEntityID[index];
+	out.type = static_cast<ParticleType3D>(m_hParticleType[index]);
+	out.active = m_hParticleActive[index] != 0u;
+	return true;
+}
+
+bool ParticleSystem::setParticleProperties(uint index, float mass, uint entityID, ParticleType3D type) {
+	if (!m_bInitialized || index >= m_numParticles ||
+		!isfinite(mass) || mass <= 0.0f ||
+		static_cast<uint>(type) > static_cast<uint>(ParticleType3D::Projectile))
+		return false;
+
+	const float inverseMass = 1.0f / mass;
+	if (!isfinite(inverseMass) || inverseMass <= 0.0f) return false;
+
+	m_hMass[index] = mass;
+	m_hInvMass[index] = inverseMass;
+	m_hEntityID[index] = entityID;
+	m_hParticleType[index] = static_cast<uint>(type);
+	uploadParticleProperties(index, 1);
+	return true;
+}
+
 bool ParticleSystem::setActiveParticleCount(uint count) {
 	if (count > m_numParticles) return false;
+
+	// Only slots crossing the active-prefix boundary change state
+	if (m_bInitialized & count != m_activeParticleCount) {
+		const uint first = (std::min)(count, m_activeParticleCount);
+		const uint end = (std::max)(count, m_activeParticleCount);
+		fill(m_hParticleActive + first, m_hParticleActive + end,
+			count > m_activeParticleCount ? 1u : 0u);
+		uploadSlots(m_dParticleActive, m_hParticleActive, first, end - first);
+	}
 
 	m_activeParticleCount = count;
 	m_params.numBodies = count;
@@ -420,7 +516,7 @@ bool ParticleSystem::setUniformActiveRadii(float radius) {
 	static constexpr float kMaximumSupportedRadius = 0.0156f;
 
 	if (!m_bInitialized ||
-		!std::isfinite(radius) ||
+		!isfinite(radius) ||
 		radius <= 0.0f ||
 		radius > kMaximumSupportedRadius) {
 
@@ -440,7 +536,7 @@ bool ParticleSystem::setUniformActiveRadii(float radius) {
 		sizeof(float) * 4 * m_activeParticleCount
 	);
 
-	for (uint i = 0; i < m_activeParticleCount; ++i)
+	for (uint i = 0; i < m_activeParticleCount; i++)
 		m_hVel[i * 4 + 3] = radius;
 
 	setArray(
@@ -461,8 +557,8 @@ bool ParticleSystem::setRandomActiveRadii(
 	static constexpr float kMaximumSupportedRadius = 0.0156f;
 
 	if (!m_bInitialized ||
-		!std::isfinite(minimumRadius) ||
-		!std::isfinite(maximumRadius) ||
+		!isfinite(minimumRadius) ||
+		!isfinite(maximumRadius) ||
 		minimumRadius <= 0.0f ||
 		minimumRadius > maximumRadius ||
 		maximumRadius > kMaximumSupportedRadius) {
@@ -486,13 +582,13 @@ bool ParticleSystem::setRandomActiveRadii(
 		sizeof(float) * 4 * m_activeParticleCount
 	);
 
-	std::mt19937 generator(seed);
-	std::uniform_real_distribution<float> radiusDistribution(
+	mt19937 generator(seed);
+	uniform_real_distribution<float> radiusDistribution(
 		minimumRadius,
 		maximumRadius
 	);
 
-	for (uint i = 0; i < m_activeParticleCount; ++i)
+	for (uint i = 0; i < m_activeParticleCount; i++)
 		m_hVel[i * 4 + 3] = radiusDistribution(generator);
 
 	setArray(
@@ -627,7 +723,7 @@ void ParticleSystem::setParticle(ParticleArray array, int index, float* data) {
 	}
 
 	const int base = index * 4;
-	for (int c = 0; c < 4; ++c) {
+	for (int c = 0; c < 4; c++) {
 		host[base + c] = data[c];
 	}
 
@@ -836,6 +932,7 @@ void ParticleSystem::initGrid(uint* size, float spacing, float jitter, uint numP
 		}
 	}
 }
+
 void ParticleSystem::reset(ParticleConfig config) {
 	const uint activeCount = m_activeParticleCount;
 	m_params.numBodies = activeCount;
@@ -931,6 +1028,7 @@ void ParticleSystem::reset(ParticleConfig config) {
 	setArray(VELOCITY, m_hVel, 0, activeCount);
 	setArray(ACCELERATION, m_hAcc, 0, activeCount);
 }
+
 ParticleProxy3D ParticleSystem::getSingleParticleProxy(uint index) {
 	ParticleProxy3D p;
 
@@ -968,7 +1066,8 @@ uint ParticleSystem::addSphere(
 		!velocity ||
 		start >= m_numParticles ||
 		latticeRadius < 0 ||
-		spacing <= 0.0f) return 0;
+		spacing <= 0.0f)
+		return 0;
 	
 	uint index = start;
 	

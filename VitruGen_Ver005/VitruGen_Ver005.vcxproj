@@ -99,9 +99,6 @@
     <ClCompile Include="marchingCubes.cpp" />
     <ClCompile Include="MeshGeometry.cpp" />
     <ClCompile Include="MeshProcessor.cpp" />
-    <ClCompile Include="MeshProcessorTests.cpp">
-      <ExcludedFromBuild>true</ExcludedFromBuild>
-    </ClCompile>
     <ClCompile Include="MeshUVGenerator.cpp" />
     <ClCompile Include="ObjMtlImporter.cpp" />
     <ClCompile Include="ParticleSimWorkspace.cpp" />
