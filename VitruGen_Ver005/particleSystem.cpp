@@ -348,7 +348,7 @@ void ParticleSystem::resetParticleProperties(uint start, uint count) {
 	uploadParticleProperties(start, count);
 }
 
-bool ParticleSystem::getParticleproperties(uint index, ParticleProperties3D& out) const {
+bool ParticleSystem::getParticleProperties(uint index, ParticleProperties3D& out) const {
 	if (!m_bInitialized || index >= m_numParticles) return false;
 	out.mass = m_hMass[index];
 	out.inverseMass = m_hInvMass[index];
@@ -379,7 +379,7 @@ bool ParticleSystem::setActiveParticleCount(uint count) {
 	if (count > m_numParticles) return false;
 
 	// Only slots crossing the active-prefix boundary change state
-	if (m_bInitialized & count != m_activeParticleCount) {
+	if (m_bInitialized && count != m_activeParticleCount) {
 		const uint first = (std::min)(count, m_activeParticleCount);
 		const uint end = (std::max)(count, m_activeParticleCount);
 		fill(m_hParticleActive + first, m_hParticleActive + end,
@@ -936,6 +936,8 @@ void ParticleSystem::initGrid(uint* size, float spacing, float jitter, uint numP
 void ParticleSystem::reset(ParticleConfig config) {
 	const uint activeCount = m_activeParticleCount;
 	m_params.numBodies = activeCount;
+	// A simulation restart also clears stale owners in reserved slots
+	resetParticleProperties(0, m_numParticles);
 
 	if (activeCount == 0) return;
 
@@ -1050,6 +1052,7 @@ ParticleProxy3D ParticleSystem::getSingleParticleProxy(uint index) {
 		: m_params.particleRadius;
 
 	p.objectId = 0;
+	getParticleProperties(index, p.physics);
 
 	return p;
 }
@@ -1132,7 +1135,8 @@ uint ParticleSystem::addSphere(
 	
 	const uint writtenCount = index - start;
 	if (writtenCount == 0) return 0;
-	
+	resetParticleProperties(start, writtenCount);
+
 	setArray(
 		POSITION,
 		m_hPos + start * 4,

@@ -83,7 +83,7 @@ public:
 	// Original storage indices, including reserved slots. Only the active
 	// prefix participates in the legacy simulation. Count changes preserve
 	// authored properties. reset() and addSphere() restore slot defaults.
-	bool getParticleproperties(uint index, ParticleProperties3D& out) const;
+	bool getParticleProperties(uint index, ParticleProperties3D& out) const;
 	bool setParticleProperties(uint index, float mass, uint entityID, ParticleType3D type);
 	unsigned int getCurrentReadBuffer() const { return m_posVbo; }
 	unsigned int getRadiiBuffer() const { return m_radVbo; }
