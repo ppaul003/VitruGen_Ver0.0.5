@@ -43,6 +43,7 @@ extern "C" {
 			exit(EXIT_SUCCESS);
 		}
 	}
+
 	void cudaGLInit(int argc, char** argv) {
 		findCudaGLDevice(argc, (const char**)argv);
 	}
@@ -102,6 +103,7 @@ extern "C" {
 	uint iDivUp(uint a, uint b) {
 		return (a % b != 0) ? (a / b + 1) : (a / b);
 	}
+
 	int divUpInt(int a, int b) {
 		return (a + b - 1) / b;
 	}
@@ -110,6 +112,7 @@ extern "C" {
 		numThreads = min(blockSize, n);
 		numBlocks = iDivUp(n, numThreads);
 	}
+
 	void integrateSystem(float* pos, float* vel, float* acc, float deltaTime, uint numParticles) {
 
 		thrust::device_ptr<float4> d_pos4((float4*)pos);
@@ -130,6 +133,7 @@ extern "C" {
 
 		calculate_forces << <numBlocks, numThreads, smSz >> > ((float4*)pos, (float4*)acc, numParticles);
 	}
+
 	void calcHash(uint* gridParticleHash, uint* gridParticleIndex, float* pos, int numParticles) {
 
 		uint numThreads, numBlocks;
@@ -172,8 +176,9 @@ extern "C" {
 
 	void collide(float* newVel, float* sortedPos, float* sortedVel, uint* gridParticleIndex,
 		uint* cellStart, uint* cellEnd, uint numParticles, uint numCells,
-		ParticleCollisionFilter filter) {
-		if (numParticles == 0) return;
+		ParticleCollisionFilter filter, const float* inverseMass, float deltaTime) {
+		if (numParticles == 0 || !std::isfinite(deltaTime) || deltaTime <= 0.0f)
+			return;
 
 #if USE_TEX
 		cudaBindTexture(0, oldPosTex, sortedPos, numParticles * sizeof(float4));
@@ -193,7 +198,9 @@ extern "C" {
 			cellStart,
 			cellEnd,
 			numParticles,
-			filter
+			filter,
+			inverseMass,
+			deltaTime
 			);
 		getLastCudaError("collideD launched failed");
 

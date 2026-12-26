@@ -29,12 +29,7 @@ namespace {
 	template<typename T>
 	void uploadSlots(T* device, const T* host, uint start, uint count) {
 		if (count == 0) return;
-		cudaMemcpy(
-			device + start, 
-			host + start, 
-			sizeof(T) * count,
-			cudaMemcpyHostToDevice
-		);
+		checkCudaErrors(cudaMemcpy(device + start, host + start, sizeof(T) * count, cudaMemcpyHostToDevice));
 	}
 
 	inline float lerpColor(float a, float b, float t) {
@@ -404,7 +399,9 @@ bool ParticleSystem::setActiveParticleCount(uint count) {
 void ParticleSystem::update(float deltaTime) {
 	assert(m_bInitialized);
 
-	if (m_activeParticleCount == 0) return;
+	// Phase 3 uses seconds, reject invalid steps before mapping the GL buffer
+	if (m_activeParticleCount == 0 || !isfinite(deltaTime) || deltaTime <= 0.0f)
+		return;
 
 	float* dPos = (float*)mapGLBufferObject(&m_cuda_posvbo_resource);
 
@@ -462,7 +459,9 @@ void ParticleSystem::update(float deltaTime) {
 			m_dCellEnd,
 			m_activeParticleCount,
 			m_numGridCells,
-			filter
+			filter,
+			m_dInvMass,
+			deltaTime
 		);
 	}
 

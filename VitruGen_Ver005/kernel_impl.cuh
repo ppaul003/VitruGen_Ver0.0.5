@@ -180,44 +180,32 @@ __device__ float3 tile_calculation(float4 myPosition, float3 acc, uint tile, uin
 }
 __device__
 float3 collideSpheres(
-	float4 posA,
-	float4 posB,
-	float4 velA,
-	float4 velB,
-	float attraction,
-	uint slotA, uint slotB) {
+	float4 posA, float4 posB,
+	float4 velA, float4 velB,
+	float attraction, uint slotA, uint slotB) {
 
-	const float3 pos_A = make_float3(posA);
-	const float3 pos_B = make_float3(posB);
-	const float3 vel_A = make_float3(velA);
-	const float3 vel_B = make_float3(velB);
+	const float3 separation = make_float3(posB) - make_float3(posA);
+	const float distance = length(separation);
+	const float overlap = velA.w + velB.w - distance;
+	if (overlap <= 0.0f) return make_float3(0.0f);
 
-	float3 relPos = pos_B - pos_A;
-	float dist = length(relPos);
+	// Reversing A and B must reverse the normal even for coincident centers
+	const float3 n = distance > 0.0f
+		? separation / distance
+		: make_float3(slotA < slotB ? 1.0f : -1.0f, 0.0f, 0.0f);
+	const float3 relative = make_float3(velB) - make_float3(velA);
+	const float normalSpeed = dot(relative, n); // negative approach
+	const float3 tangent = relative - normalSpeed * n;
 
-	float collideDist = velA.w + velB.w;
+	// clamp the compressive force so samping cannot pull a separating pair together
+	const float stiffness = fmaxf(0.0f, cSimParams.spring);
+	const float damping = fmaxf(0.0f, cSimParams.damping);
+	const float shear = fmaxf(0.0f, cSimParams.shear);
+	const float compression = fmaxf(0.0f, stiffness * overlap - damping * normalSpeed);
+	float3 force = -compression * n;
+	if (compression > 0.0f) force += shear * tangent;
 
-	float3 force = make_float3(0.0f);
-
-	if (dist < collideDist) {
-		// At coincident centers chooose opposite normals for the two visits
-		const float3 norm = dist > 0.0f
-			? relPos / dist
-			: make_float3(slotA < slotB ? 1.0f : 1.0f, 0.0f, 0.0f);
-		float3 relVel = vel_B - vel_A;
-		float3 tanVel = relVel - (dot(relVel, norm) * norm);
-
-		// spring force
-		force = -cSimParams.spring * (collideDist - dist) * norm;
-		// dashpot (damping) force
-		force += cSimParams.damping * relVel;
-		// tangential shear force
-		force += cSimParams.shear * tanVel;
-		// attraction
-		force += cSimParams.attraction * relPos;
-	}
-
-	return force;
+	return force + attraction * separation;
 }
 
 // slotA is already known to be active, both indices are ORIGINAL slots
@@ -247,10 +235,10 @@ float3 collideCell(
 	uint* cellEnd,
 	const ParticleCollisionFilter& filter) {
 
-	uint gridHash = calcGridHash(gridPos);
-	uint startIndex = FETCH(cellStart, gridHash);
+	const uint gridHash = calcGridHash(gridPos);
+	const uint startIndex = FETCH(cellStart, gridHash);
 	float3 force = make_float3(0.0f);
-	if (startIndex != 0xffffffffu) return force;
+	if (startIndex == 0xffffffffu) return force;
 
 	const uint endIndex = FETCH(cellEnd, gridHash);
 	for (int j = startIndex; j < endIndex; j++) {
@@ -268,7 +256,6 @@ float3 collideCell(
 			slotA, slotB
 		);
 	}
-
 	return force;
 }
 ///-----------------------------------------------------------------------------------------
@@ -1305,13 +1292,15 @@ void collideD(
 	uint* cellStart,
 	uint* cellEnd,
 	uint numParticles,
-	ParticleCollisionFilter filter) {
+	ParticleCollisionFilter filter,
+	const float* inverseMass,
+	float deltaTime) {
 
 	const uint index = blockIdx.x * blockDim.x + threadIdx.x;
 	if (index >= numParticles) return;
 
 	const uint slotA = gridParticleIndex[index];
-	float4 vel = FETCH(oldVel, index);
+	const float4 vel = FETCH(oldVel, index);
 	if (!filter.active[slotA]) {
 		newVel[slotA] = vel;
 		return;
@@ -1330,8 +1319,11 @@ void collideD(
 			}
 		}
 	}
-	// retain the existing velocity correction and the per-particle radius
-	newVel[slotA] = make_float4(make_float3(vel) + force, vel.w);
+
+	// Each thread updates only its own original slot from the sorted snapshot
+	// The same pair is visited from B, where its fore has the opposite sign
+	const float3 deltaV = force * (deltaTime * inverseMass[slotA]);
+	newVel[slotA] = make_float4(make_float3(vel) + deltaV, vel.w);
 }
 
 __global__

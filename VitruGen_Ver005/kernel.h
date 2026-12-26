@@ -87,7 +87,8 @@ extern "C" {
     void collide(float* newVel, float* sortedPos, float* sortedVel, unsigned int* gridParticleIndex,
         unsigned int* cellStart, unsigned int* cellEnd,
         unsigned int numParticles, unsigned int numCells,
-        ParticleCollisionFilter filter);
+        ParticleCollisionFilter filter,
+        const float* inverseMass, float deltaTime);
 
     void sortParticles(unsigned int* dGridParticleHash, unsigned int* dGridParticleIndex, unsigned int numParticles);
     ///-----------------------------------------------------------------------------------------
