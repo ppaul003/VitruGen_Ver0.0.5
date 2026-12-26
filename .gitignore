@@ -1,0 +1,24 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+
+# Build artifacts
+x64/
+Debug/
+Release/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.tlog
+*.bak
+
+# Allow Wavefront OBJ assets in INPUTS
+!**/INPUTS/**/*.obj
+
+# Generated VitruGen assets
+**/OUTPUT/*
+!**/OUTPUT/.gitkeep
+**/SINGLE_PARTICLE_DATA/p0.obj
+**/SINGLE_PARTICLE_DATA/p0.mtl
