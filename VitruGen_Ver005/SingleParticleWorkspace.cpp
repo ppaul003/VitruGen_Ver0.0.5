@@ -253,6 +253,8 @@ bool SingleParticleWorkspace::captureSubLinkAssembly(vitru::StaticParticleAsset&
 	asset.schemaVersion = vitru::kStaticParticleSchemaVersion;
 	asset.collision.radius = m_particleRadius;
 	asset.anchor.collision = asset.collision;
+	asset.anchor.fitMode = m_meshBoundMode == MeshBoundMode::Fill
+		? vitru::ParticleFitMode::Fill : vitru::ParticleFitMode::CollisionSafe;
 	return asset.validateSubLinks();
 }
 
@@ -301,6 +303,8 @@ bool SingleParticleWorkspace::restoreSubLinkAssembly(const vitru::StaticParticle
 	}
 	// A single restored sphere remains authoritative for all attachment meshes.
 	m_particleRadius = asset.collision.radius;
+	m_meshBoundMode = asset.anchor.fitMode == vitru::ParticleFitMode::Fill
+		? MeshBoundMode::Fill : MeshBoundMode::Default;
 	if (m_anchorPlaced) {
 		placeAnchor();
 		if (m_services) syncParticleRendering(*m_services);

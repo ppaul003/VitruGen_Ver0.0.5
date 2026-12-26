@@ -345,7 +345,21 @@ bool loadVspaManifest(const fs::path& manifestPath, StaticParticleAsset& output,
 	const JsonValue* anchor = parsed.value.find("particle_anchor");
 	asset.anchor.particleIndex = static_cast<std::uint32_t>(number(member(anchor, "particle_index"), 0.0)); asset.anchor.pivotMode = pivotMode(text(member(anchor, "pivot_mode"))); asset.anchor.fitMode = fitMode(text(member(anchor, "fit_mode")));
 	asset.anchor.translation = readVec3(member(anchor, "translation"), readVec3(member(anchor, "local_translation"))); asset.anchor.rotationDegrees = readVec3(member(anchor, "rotation_degrees"), readVec3(member(anchor, "local_rotation_degrees"))); asset.anchor.scale = readVec3(member(anchor, "scale"), readVec3(member(anchor, "local_scale"), { 1,1,1 }));
-	asset.collision.radius = static_cast<float>(number(member(anchor, "radius"), 0.5)); asset.anchor.collision = asset.collision;
+	// Mesh fitting uses this radius, whereas sub-link offsets are in workspace units.
+	// Read the writer's key first. Older bundles may use "radius" instead.
+	const JsonValue* radius = member(anchor, "collision_radius");
+	if (!radius) radius = member(anchor, "radius");
+	if (version == 2u) {
+		if (!strictFloat(radius, asset.collision.radius) || asset.collision.radius <= 0.0f) {
+			report.errors.push_back("VSPA v2 requires a positive finite particle_anchor.collision_radius.");
+			return false;
+		}
+	}
+	else {
+		// Legacy mesh-only assets may have no collision metadata.
+		asset.collision.radius = static_cast<float>(number(radius, 0.5));
+	}
+	asset.anchor.collision = asset.collision;
 	const JsonValue* volumetric =
 		parsed.value.find("volumetric_source");
 
