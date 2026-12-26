@@ -70,6 +70,11 @@ public:
 	WorkspaceMenuPresentation menu() const;
 	bool handleMenuCommand(int command);
 	SingleParticleWorkspace::HostRequest takeSingleParticleHostRequest();
+	bool takeLinkedNodeLoad() { return m_linkedParticlesWorkspace.takeNodeLoad(); }
+	bool finishLinkedNodeLoad(const vitru::StaticParticleAsset& asset) {
+		return m_activeWorkspace == &m_linkedParticlesWorkspace &&
+			m_linkedParticlesWorkspace.assignNodeAsset(asset, m_services);
+	}
 
 	TextureMap2DWorkspace::HostRequest takeTextureMap2DHostRequest();
 	void replaceTextureMap2DOutputCatalog(std::vector<vitru::StaticAssetCatalogEntry> catalog);

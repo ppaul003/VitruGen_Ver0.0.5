@@ -175,6 +175,11 @@ public:
 		bool selected = false;
 	};
 	bool uploadStaticMesh(const vitru::StaticParticleAsset& asset, ParticleMesh& mesh);
+	void drawLinkedWorkplane(int slice) { drawXYWorkplane(slice, false, 0, 0); }
+	void drawLinkedMesh(const ParticleMesh& mesh, float radius, bool fill, float scale = 1.0f,
+        bool selected = false, bool wireframe = false);
+    void drawLinkedParticle(const ParticleProxy3D& particle, const float4& color,
+        bool selected, bool wireframe, bool showSphere, bool showCollision, bool showCage);
 	void displayVolumeReference(const ParticleMesh& mesh, float theta, float phi, float zs,
 		const glm::vec3& offset, const glm::vec3& railEnd, bool showRail);
 
@@ -184,6 +189,7 @@ public:
 
 	void setWindowSize(int w, int h) { m_window_w = w; m_window_h = h; }
 	void setFOV(float fov) { m_fov = fov; }
+	float getFOV() const { return m_fov; }
 
 	void setWorkspaceGrid(const vitru::WorkspaceGrid& grid) {
 		if (grid.available()) m_workspaceGrid = grid;

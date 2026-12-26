@@ -111,6 +111,7 @@ void Tesseract::shutdown() {
 	if (m_activeWorkspace) m_activeWorkspace->exit(m_services);
 	m_activeWorkspace = nullptr;
 
+	m_linkedParticlesWorkspace.shutdown();
 	m_singleParticleWorkspace.shutdown();
 }
 

@@ -697,6 +697,10 @@ void EuclidEngine::onMouse(int button, int state, int x, int y) {
 		workspaceHandled = m_tesseract.handleInput(result.workspaceInput);
 	}
 
+	if (workspaceHandled && button == GLUT_LEFT_BUTTON && state == GLUT_DOWN &&
+		m_arbiter.getActiveWorkspace() == TheArbiter::WorkspaceId::LINKED_PARTICLES_MCAD)
+		rebuildMenus();
+
 	if (!workspaceHandled && isWheel) {
 		switch (m_camera.getBehaviorMode()) {
 		case CameraProcessor::CAM_SINGLE_PARTICLE_VOLUME:
@@ -1014,7 +1018,8 @@ void EuclidEngine::openStaticParticleLoadPanel(StaticAssetJobKind kind) {
 	m_staticAssetPanel.mode = ViewPort::ObjExportPanelMode::SELECT;
 
 	const bool reference = kind == StaticAssetJobKind::Reference;
-	m_staticAssetPanel.titleText = kind == StaticAssetJobKind::SubLinkMesh
+	m_staticAssetPanel.titleText = kind == StaticAssetJobKind::LinkedNode
+		? "MS_TEST - ASSIGN STATIC PARTICLE" : kind == StaticAssetJobKind::SubLinkMesh
 		? "VITRUGEN SUB-LINK OBJ LOAD" :
 		reference ? "VITRUGEN REFERENCE MODEL LOAD" : "VITRUGEN STATIC PARTICLE LOAD";
 
@@ -1104,7 +1109,8 @@ void EuclidEngine::beginStaticParticleAssetJob() {
 			return;
 		}
 	}
-	else if (kind == StaticAssetJobKind::Load || kind == StaticAssetJobKind::Reference ||
+	else if (kind == StaticAssetJobKind::Load || kind == StaticAssetJobKind::LinkedNode ||
+		kind == StaticAssetJobKind::Reference ||
 		kind == StaticAssetJobKind::SubLinkMesh) {
 		if (m_staticAssetCatalog.empty() || m_staticAssetPanel.selectedIndex < 0 ||
 			m_staticAssetPanel.selectedIndex >= static_cast<int>(m_staticAssetCatalog.size())) return;
@@ -1141,7 +1147,7 @@ void EuclidEngine::beginStaticParticleAssetJob() {
 						reopened.errors.begin(), reopened.errors.end());
 				}
 			}
-			else if (kind == StaticAssetJobKind::Reference) {
+			else if (kind == StaticAssetJobKind::Reference || kind == StaticAssetJobKind::LinkedNode) {
 				result.success = vitru::readStaticParticleSource(manifest, result.asset, result.report);
 			}
 			else if (kind == StaticAssetJobKind::SubLinkMesh) {
@@ -1240,6 +1246,15 @@ void EuclidEngine::advanceStaticParticleAssetJob() {
 
 	// Reference uploads run on the GL thread. Never fall through to installing
 	// the active particle, restoring its volume or refreshing the workspace OBJ.
+	if (m_staticAssetJobKind == StaticAssetJobKind::LinkedNode) {
+		if (!m_tesseract.finishLinkedNodeLoad(result.asset)) {
+			m_staticAssetPanel.mode = ViewPort::ObjExportPanelMode::FAILED;
+			m_staticAssetPanel.statusText = "Node upload failed. Previous mesh retained.";
+			return;
+		}
+		closeStaticParticleAssetPanel();
+		return;
+	}
 	if (m_staticAssetJobKind == StaticAssetJobKind::SubLinkMesh) {
 		if (!m_tesseract.finishSubLinkMeshPick(result.asset)) {
 			m_staticAssetPanel.mode = ViewPort::ObjExportPanelMode::FAILED;
@@ -1442,7 +1457,8 @@ bool EuclidEngine::handleStaticParticleAssetModalKeyboard(const KeyboardInput::K
 	if (m_staticAssetPanel.mode == Mode::WORKING) return true;
 
 	// A failed reference can be reselected without losing the current comparison.
-	if ((m_staticAssetJobKind == StaticAssetJobKind::Reference || m_staticAssetJobKind == StaticAssetJobKind::SubLinkMesh) &&
+	if ((m_staticAssetJobKind == StaticAssetJobKind::Reference || m_staticAssetJobKind == StaticAssetJobKind::SubLinkMesh ||
+		m_staticAssetJobKind == StaticAssetJobKind::LinkedNode) &&
 		m_staticAssetPanel.mode == Mode::FAILED) {
 		if (event.signal == KeyboardInput::KEY_E || event.signal == KeyboardInput::KEY_ENTER ||
 			event.signal == KeyboardInput::KEY_Q || event.signal == KeyboardInput::KEY_ESCAPE) {
@@ -1609,6 +1625,11 @@ bool EuclidEngine::saveTextureMap2DAs(
 }
 
 void EuclidEngine::consumeWorkspaceHostRequest() {
+	if (m_tesseract.takeLinkedNodeLoad()) {
+		openStaticParticleLoadPanel(StaticAssetJobKind::LinkedNode);
+		return;
+	}
+
 	using GridRequest = TextureMap2DWorkspace::HostRequestType;
 	const TextureMap2DWorkspace::HostRequest gridRequest =
 		m_tesseract.takeTextureMap2DHostRequest();

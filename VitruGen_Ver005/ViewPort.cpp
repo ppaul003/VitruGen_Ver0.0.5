@@ -350,7 +350,7 @@ void ViewPort::drawPresentationHeader(const WorkspacePresentation& presentation)
 
 	drawText2D(
 		x, 128.0f,
-		"VitruGen SIMCAD Ver 0.0.4",
+		"VitruGen SIMCAD Ver 0.0.5",
 		GLUT_BITMAP_HELVETICA_18
 	);
 

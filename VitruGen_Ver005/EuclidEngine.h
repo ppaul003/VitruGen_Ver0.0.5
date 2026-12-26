@@ -68,7 +68,8 @@ private:
 		Save, 
 		Load,
 		Reference,
-		SubLinkMesh
+		SubLinkMesh,
+		LinkedNode
 	};
 
 	enum class HostModalMode {

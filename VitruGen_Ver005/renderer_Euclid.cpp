@@ -5532,6 +5532,41 @@ void EuclidRenderer::drawParticleRenderCage(const ParticleProxy3D& p) {
     glUseProgram(static_cast<GLuint>(oldProgram));
 }
 
+// The linked workspace supplies the node's local frame on the model-view stack.
+void EuclidRenderer::drawLinkedMesh(const ParticleMesh& mesh, float radius, bool fill, float scale,
+    bool selected, bool wireframe) {
+    if (!mesh.loaded || mesh.maxExtent <= 0.0f || radius <= 0.0f) return;
+    const float fit = 2.0f * radius / mesh.maxExtent;
+    drawMesh(mesh, vec3(0.0f), (fill ? fit : std::min(1.0f, fit)) * scale,
+        mesh.center, make_float4(1, 1, 1, 1), selected, wireframe);
+}
+
+// Reuse the SINGLE_PARTICLE render passes without installing a shared active
+// ParticleSystem. Each linked particle has its own radius and display state.
+void EuclidRenderer::drawLinkedParticle(const ParticleProxy3D& p, const float4& color,
+    bool selected, bool wireframe, bool showSphere, bool showCollision, bool showCage) {
+    if (p.radius <= 0.0f) return;
+    if (showSphere) {
+        if (wireframe) {
+            drawParticleWireSphere(p, selected ? make_float4(1.0f, 0.55f, 0.06f, 1.0f) : color,
+                selected ? 1.8f : 1.35f, 1.0f, false);
+        } else {
+            const float pos[4] = { p.position.x, p.position.y, p.position.z, 1.0f };
+            const float rgba[4] = { color.x, color.y, color.z, color.w };
+            glDisable(GL_POINT_SMOOTH);
+            drawParticleSphere(m_program0, pos, p.radius, rgba, false, m_globalLightDir);
+            if (selected) {
+                const float highlight[4] = { 1.0f, 0.35f, 0.05f, 0.85f };
+                drawParticleSphere(m_program1, pos, p.radius * 1.35f, highlight, true, m_globalLightDir);
+            }
+            glDisable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
+        }
+    }
+    if (showCollision)
+        drawParticleWireSphere(p, make_float4(0.15f, 0.95f, 1.0f, 1.0f), 2.25f, 0.92f, true);
+    if (showCage) drawParticleRenderCage(p);
+}
+
 void EuclidRenderer::drawParticleMeshOBJ(
     const ParticleProxy3D& p,
     const float4& color,
