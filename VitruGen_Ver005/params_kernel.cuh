@@ -31,6 +31,22 @@ typedef unsigned char uchar;
 #define FETCH(t, i) ((t)[(i)])
 #endif
 
+// Phase 4. Stored by original slot, indipendent of mesh, role and velocity
+enum class CollisionKind3D : uint {
+    Sphere, 
+    Ellipsoid, 
+    Capsule
+};
+
+struct ParticleShape3D {
+    CollisionKind3D kind = CollisionKind3D::Sphere;
+    // Elliposoid uses XYZ, capsule uses (cap radius ratio, 1, cap radius ratio)
+    float3 scale = { 1.f, 1.f, 1.f };
+    float4 orientation = { 0.f, 0.f, 0.f, 1.f };
+};
+
+static_assert(sizeof(ParticleShape3D) == 32, "Unexpected shape layout");
+
 struct SimParams {
 	uint numCells;
 	uint numBodies;

@@ -74,7 +74,10 @@ extern "C" {
     /// <PARTICLE SYSTEM CUDA SOLVER>
     ///-----------------------------------------------------------------------------------------
     void setParameters(SimParams* hostParams);
-    void integrateSystem(float* pos, float* vel, float* acc, float deltaTime, unsigned int numParticles);
+
+    void integrateSystem(float* pos, float* vel, float* acc, 
+        const ParticleShape3D* shapes, float deltaTime, unsigned int numParticles);
+
     void forcesKernel(float* pos, float* acc, int numParticles);
     void calcHash(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float* pos, int numParticles);
 
@@ -87,8 +90,8 @@ extern "C" {
     void collide(float* newVel, float* sortedPos, float* sortedVel, unsigned int* gridParticleIndex,
         unsigned int* cellStart, unsigned int* cellEnd,
         unsigned int numParticles, unsigned int numCells,
-        ParticleCollisionFilter filter,
-        const float* inverseMass, float deltaTime);
+        ParticleCollisionFilter filter, const float* inverseMass, 
+        const ParticleShape3D* shapes, float maxRadius, float deltaTime);
 
     void sortParticles(unsigned int* dGridParticleHash, unsigned int* dGridParticleIndex, unsigned int numParticles);
     ///-----------------------------------------------------------------------------------------

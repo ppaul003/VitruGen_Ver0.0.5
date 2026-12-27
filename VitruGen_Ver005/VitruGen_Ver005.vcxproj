@@ -146,6 +146,7 @@
     <ClInclude Include="MeshUVGenerator.h" />
     <ClInclude Include="ObjMtlImporter.h" />
     <ClInclude Include="params_kernel.cuh" />
+    <ClInclude Include="particleContact.cuh" />
     <ClInclude Include="ParticleSimWorkspace.h" />
     <ClInclude Include="particleSystem.h" />
     <ClInclude Include="PngImage.h" />

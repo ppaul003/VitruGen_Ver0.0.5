@@ -36,6 +36,7 @@ struct ParticleProxy3D {
 	float radius = 0.0f;
 	uint objectId = 0;
 	ParticleProperties3D physics;
+	ParticleShape3D shape;
 
 	ParticleProxy3D() : 
 		position(make_float4(0.0f, 0.0f, 0.0f, 1.0f)),
@@ -83,6 +84,8 @@ public:
 	// Original storage indices, including reserved slots. Only the active
 	// prefix participates in the legacy simulation. Count changes preserve
 	// authored properties. reset() and addSphere() restore slot defaults.
+	bool getParticleShape(uint index, ParticleShape3D& out) const;
+	bool setParticleShape(uint index, const ParticleShape3D& shape);
 	bool getParticleProperties(uint index, ParticleProperties3D& out) const;
 	bool setParticleProperties(uint index, float mass, uint entityID, ParticleType3D type);
 	unsigned int getCurrentReadBuffer() const { return m_posVbo; }
@@ -180,6 +183,8 @@ protected:
 	float* m_hAcc;
 	// Host owns the metadata untill kernels start writing these fields
 	float* m_hMass = nullptr;
+	ParticleShape3D* m_hShapes = nullptr;
+	float m_maxUploadedRadius = 0.f;
 	float* m_hInvMass = nullptr;
 	uint* m_hEntityID = nullptr;
 	uint* m_hParticleType = nullptr;
@@ -205,6 +210,7 @@ protected:
 	// One scalar per slot. Keep position.w (legacy N-body mass) and
 	// velocity.w (radius) unchanged for existing kernels.
 	float* m_dMass = nullptr;
+	ParticleShape3D* m_dShapes = nullptr;
 	float* m_dInvMass = nullptr;
 	uint* m_dEntityID = nullptr;
 	uint* m_dParticleType = nullptr;

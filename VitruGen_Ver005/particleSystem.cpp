@@ -191,6 +191,7 @@ void ParticleSystem::_initialize(uint numParticles) {
 	memset(m_hAcc, 0, memSize);
 	
 	m_hMass = new float[m_numParticles];
+	m_hShapes = new ParticleShape3D[m_numParticles];
 	m_hInvMass = new float[m_numParticles];
 	m_hEntityID = new uint[m_numParticles];
 	m_hParticleType = new uint[m_numParticles];
@@ -223,6 +224,7 @@ void ParticleSystem::_initialize(uint numParticles) {
 	//allocateArray((void**)&m_dEntityID, uSize);
 	//allocateArray((void**)&m_dParticleType, uSize);
 	//allocateArray((void**)&m_dParticleActive, uSize);
+	checkCudaErrors(cudaMalloc(&m_dShapes, sizeof(ParticleShape3D) * m_numParticles));
 	checkCudaErrors(cudaMalloc(&m_dMass, mSize));
 	checkCudaErrors(cudaMalloc(&m_dInvMass, mSize));
 	checkCudaErrors(cudaMalloc(&m_dEntityID, uSize));
@@ -271,6 +273,7 @@ void ParticleSystem::_finalize() {
 	delete[] m_hVel;
 	delete[] m_hAcc;
 	delete[] m_hMass;
+	delete[] m_hShapes;
 	delete[] m_hInvMass;
 	delete[] m_hEntityID;
 	delete[] m_hParticleType;
@@ -283,6 +286,7 @@ void ParticleSystem::_finalize() {
 	freeArray(m_dVel);
 	freeArray(m_dAcc);
 	freeArray(m_dMass);
+	freeArray(m_dShapes);
 	freeArray(m_dInvMass);
 	freeArray(m_dEntityID);
 	freeArray(m_dParticleType);
@@ -337,6 +341,7 @@ void ParticleSystem::resetParticleProperties(uint start, uint count) {
 	const ParticleProperties3D defaults{};
 	for (uint i = start; i < start + count; i++) {
 		m_hMass[i] = defaults.mass;
+		m_hShapes[i] = ParticleShape3D{};
 		m_hInvMass[i] = defaults.inverseMass;
 		m_hEntityID[i] = defaults.entityID;
 		m_hParticleType[i] = static_cast<uint>(defaults.type);
@@ -345,7 +350,55 @@ void ParticleSystem::resetParticleProperties(uint start, uint count) {
 			? 1u
 			: 0u;
 	}
+	uploadSlots(m_dShapes, m_hShapes, start, count);
 	uploadParticleProperties(start, count);
+}
+
+bool ParticleSystem::getParticleShape(uint index, ParticleShape3D& out) const {
+	if (!m_bInitialized || index >= m_numParticles) return false;
+	out = m_hShapes[index];
+	return true;
+}
+
+bool ParticleSystem::setParticleShape(uint index, const ParticleShape3D& shape) {
+	if (!m_bInitialized || index >= m_numParticles) return false;
+	const auto validScale = [](float x) { return x > 0.f && x <= 1.f; };
+	const float3 s = shape.scale;
+	if (!validScale(s.x) || !validScale(s.y) || !validScale(s.z)) return false;
+	switch (shape.kind) {
+	case CollisionKind3D::Sphere:
+		if (s.x != 1.f || s.y != 1.f || s.z != 1.f) return false;
+		break;
+	case CollisionKind3D::Capsule:
+		if (s.x != s.z || s.y != 1.f) return false;
+		break;
+	case CollisionKind3D::Ellipsoid:
+		break;
+	default:
+		return false;
+	}
+
+	const float4 q = shape.orientation;
+
+	const double len = sqrt(
+		double(q.x) * q.x + 
+		double(q.y) * q.y + 
+		double(q.z) * q.z + 
+		double(q.w) * q.w
+	);
+
+	if (!isfinite(len) || len < 1.e-12)return false;
+
+	m_hShapes[index] = shape;
+	m_hShapes[index].orientation = make_float4(
+		float(q.x / len), 
+		float(q.y / len), 
+		float(q.z / len), 
+		float(q.w / len)
+	);
+
+	uploadSlots(m_dShapes, m_hShapes, index, 1);
+	return true;
 }
 
 bool ParticleSystem::getParticleProperties(uint index, ParticleProperties3D& out) const {
@@ -410,6 +463,7 @@ void ParticleSystem::update(float deltaTime) {
 		dPos,
 		m_dVel,
 		m_dAcc,
+		m_dShapes,
 		deltaTime,
 		m_activeParticleCount
 	);
@@ -461,6 +515,8 @@ void ParticleSystem::update(float deltaTime) {
 			m_numGridCells,
 			filter,
 			m_dInvMass,
+			m_dShapes,
+			m_maxUploadedRadius,
 			deltaTime
 		);
 	}
@@ -644,8 +700,7 @@ float* ParticleSystem::getArray(ParticleArray array) {
 	return hdata;
 }
 
-float4 ParticleSystem::
-getSingleParticle(ParticleArray array, uint index) {
+float4 ParticleSystem::getSingleParticle(ParticleArray array, uint index) {
 
 	if (!m_bInitialized || index >= m_numParticles) {
 		return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -756,6 +811,11 @@ void ParticleSystem::setArray(ParticleArray array, const float* data, int start,
 				break;
 
 	case VELOCITY:
+		// All radius uploads pass here. Partial write may leave a conervative maximum
+		if (start == 0 && count >= 0 && uint(count) == m_numParticles)
+			m_maxUploadedRadius = 0.f;
+		for (int i = 0; i < count; i++)
+			m_maxUploadedRadius = fmaxf(m_maxUploadedRadius, data[4 * i + 3]);
 		copyArrayToDevice(m_dVel, data, start * 4 * sizeof(float), count * 4 * sizeof(float));
 		break;
 
@@ -1064,6 +1124,7 @@ ParticleProxy3D ParticleSystem::getSingleParticleProxy(uint index) {
 
 	p.objectId = 0;
 	getParticleProperties(index, p.physics);
+	getParticleShape(index, p.shape);
 
 	return p;
 }

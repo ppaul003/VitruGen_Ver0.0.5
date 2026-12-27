@@ -8,6 +8,7 @@
 //#include <math_constants.h>
 
 #include "params_kernel.cuh"
+#include "particleContact.cuh"
 #include "kernel.h"
 
 #define EPS 0.01f
@@ -182,17 +183,30 @@ __device__
 float3 collideSpheres(
 	float4 posA, float4 posB,
 	float4 velA, float4 velB,
-	float attraction, uint slotA, uint slotB) {
+	float attraction, 
+	uint slotA, uint slotB, 
+	const ParticleShape3D* shapes) {
 
 	const float3 separation = make_float3(posB) - make_float3(posA);
 	const float distance = length(separation);
-	const float overlap = velA.w + velB.w - distance;
-	if (overlap <= 0.0f) return make_float3(0.0f);
+	float overlap = velA.w + velB.w - distance;
+	if (!(overlap > 0.f) || !(velA.w > 0.f && velB.w > 0.f)) return make_float3(0.f);
 
-	// Reversing A and B must reverse the normal even for coincident centers
-	const float3 n = distance > 0.0f
-		? separation / distance
-		: make_float3(slotA < slotB ? 1.0f : -1.0f, 0.0f, 0.0f);
+	float3 n;
+	if (shapes[slotA].kind == CollisionKind3D::Sphere &&
+		shapes[slotB].kind == CollisionKind3D::Sphere) {
+		n = distance > 0.f
+			? separation / distance
+			: make_float3(slotA < slotB? 1.f : -1.f, 0.f, 0.f);
+	}
+	else {
+		// Both threads solve in identical slot order, including degenerate cases
+		const bool flip = slotB < slotA;
+		if (!vgcontact::solve(shapes[flip ? slotB : slotA], flip ? velB.w : velA.w,
+			shapes[flip ? slotA : slotB], flip ? velA.w : velB.w,
+			flip ? (-1.f) * separation : separation, n, overlap)) return make_float3(0.f);
+		if (flip) n = -n;
+	}
 	const float3 relative = make_float3(velB) - make_float3(velA);
 	const float normalSpeed = dot(relative, n); // negative approach
 	const float3 tangent = relative - normalSpeed * n;
@@ -233,7 +247,8 @@ float3 collideCell(
 	const uint* gridParticleIndex,
 	uint* cellStart,
 	uint* cellEnd,
-	const ParticleCollisionFilter& filter) {
+	const ParticleCollisionFilter& filter,
+	const ParticleShape3D* shapes) {
 
 	const uint gridHash = calcGridHash(gridPos);
 	const uint startIndex = FETCH(cellStart, gridHash);
@@ -253,7 +268,7 @@ float3 collideCell(
 			pos, pos2, 
 			vel, vel2, 
 			cSimParams.attraction,
-			slotA, slotB
+			slotA, slotB, shapes
 		);
 	}
 	return force;
@@ -705,6 +720,7 @@ __device__
 float planeSDF(float3 pos, float3 norm, float d) {
 	return dot(pos, normalize(norm)) - d;
 }
+
 __device__
 bool rayPlaneIntersect(
 	Ray myRay,
@@ -1294,6 +1310,8 @@ void collideD(
 	uint numParticles,
 	ParticleCollisionFilter filter,
 	const float* inverseMass,
+	const ParticleShape3D* shapes,
+	float maxRadius,
 	float deltaTime) {
 
 	const uint index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1309,13 +1327,20 @@ void collideD(
 	const float4 pos = FETCH(oldPos, index);
 	const int3 gridPos = calcGridPos(make_float3(pos));
 	float3 force = make_float3(0.0f);
-	for (int z = -1; z <= 1; z++) {
-		for (int y = -1; y <= 1; y++) {
-			for (int x = -1; x <= 1; x++) {
+	// Visit each wrapped bucket at most once even on tiny grids
+	const float reach = vel.w + maxRadius;
+	const float3 cell = cSimParams.cellSize;
+	const uint3 dims = cSimParams.gridSize;
+	const int2 rx = vgcontact::range(reach, cell.x, dims.x);
+	const int2 ry = vgcontact::range(reach, cell.y, dims.y);
+	const int2 rz = vgcontact::range(reach, cell.z, dims.z);
+	for (int z = rz.x; z <= rz.y; z++) {
+		for (int y = ry.x; y <= ry.y; y++) {
+			for (int x = rx.x; x <= rx.y; x++) {
 				int3 neighbourPos = gridPos + make_int3(x, y, z);
 
 				force += collideCell(neighbourPos, slotA, pos, vel,
-					oldPos, oldVel, gridParticleIndex, cellStart, cellEnd, filter);
+					oldPos, oldVel, gridParticleIndex, cellStart, cellEnd, filter, shapes);
 			}
 		}
 	}

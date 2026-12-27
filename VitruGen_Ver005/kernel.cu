@@ -113,15 +113,17 @@ extern "C" {
 		numBlocks = iDivUp(n, numThreads);
 	}
 
-	void integrateSystem(float* pos, float* vel, float* acc, float deltaTime, uint numParticles) {
+	void integrateSystem(float* pos, float* vel, float* acc, 
+		const ParticleShape3D* shapes, float deltaTime, uint numParticles) {
 
 		thrust::device_ptr<float4> d_pos4((float4*)pos);
 		thrust::device_ptr<float4> d_vel4((float4*)vel);
 		thrust::device_ptr<float4> d_acc4((float4*)acc);
+		thrust::device_ptr<const ParticleShape3D> d_shapes(shapes);
 
 		thrust::for_each(
-			thrust::make_zip_iterator(thrust::make_tuple(d_pos4, d_vel4, d_acc4)),
-			thrust::make_zip_iterator(thrust::make_tuple(d_pos4 + numParticles, d_vel4 + numParticles, d_acc4 + numParticles)),
+			thrust::make_zip_iterator(thrust::make_tuple(d_pos4, d_vel4, d_acc4, d_shapes)),
+			thrust::make_zip_iterator(thrust::make_tuple(d_pos4 + numParticles, d_vel4 + numParticles, d_acc4 + numParticles, d_shapes + numParticles)),
 			integrate_functor(deltaTime));
 	}
 
@@ -176,7 +178,9 @@ extern "C" {
 
 	void collide(float* newVel, float* sortedPos, float* sortedVel, uint* gridParticleIndex,
 		uint* cellStart, uint* cellEnd, uint numParticles, uint numCells,
-		ParticleCollisionFilter filter, const float* inverseMass, float deltaTime) {
+		ParticleCollisionFilter filter, const float* inverseMass, 
+		const ParticleShape3D* shapes, float maxRadius, float deltaTime) {
+
 		if (numParticles == 0 || !std::isfinite(deltaTime) || deltaTime <= 0.0f)
 			return;
 
@@ -200,6 +204,8 @@ extern "C" {
 			numParticles,
 			filter,
 			inverseMass,
+			shapes,
+			maxRadius,
 			deltaTime
 			);
 		getLastCudaError("collideD launched failed");
