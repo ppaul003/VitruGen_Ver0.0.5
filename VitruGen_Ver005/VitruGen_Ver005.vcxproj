@@ -95,6 +95,7 @@
     <ClCompile Include="Graph2DWorkspace.cpp" />
     <ClCompile Include="Graph3DWorkspace.cpp" />
     <ClCompile Include="JsonValue.cpp" />
+    <ClCompile Include="LinkedParticleAsset.cpp" />
     <ClCompile Include="LinkedParticlesWorkspace.cpp" />
     <ClCompile Include="marchingCubes.cpp" />
     <ClCompile Include="MeshGeometry.cpp" />
@@ -139,6 +140,7 @@
     <ClInclude Include="JsonValue.h" />
     <ClInclude Include="kernel.h" />
     <ClInclude Include="kernel_impl.cuh" />
+    <ClInclude Include="LinkedParticleAsset.h" />
     <ClInclude Include="LinkedParticlesWorkspace.h" />
     <ClInclude Include="marchingCubes.h" />
     <ClInclude Include="MeshGeometry.h" />
@@ -146,7 +148,9 @@
     <ClInclude Include="MeshUVGenerator.h" />
     <ClInclude Include="ObjMtlImporter.h" />
     <ClInclude Include="params_kernel.cuh" />
+    <ClInclude Include="particleActuator.cuh" />
     <ClInclude Include="particleContact.cuh" />
+    <ClInclude Include="particleJoint.cuh" />
     <ClInclude Include="particleRotation.cuh" />
     <ClInclude Include="ParticleSimWorkspace.h" />
     <ClInclude Include="particleSystem.h" />

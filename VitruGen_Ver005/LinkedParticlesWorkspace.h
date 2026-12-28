@@ -3,13 +3,14 @@
 
 #include "TheArbiter.h"
 #include "IWorkspace.h"
+#include "LinkedParticleAsset.h"
 #include <glm/glm.hpp>
 #include <array>
 #include <memory>
 
 namespace vitru { struct StaticParticleAsset; }
 
-class LinkedParticlesWorkspace final : public IWorkspace {
+class LinkedParticlesWorkspace final : public IWorkspace, private vitru::LinkedParticleAsset {
 public:
     LinkedParticlesWorkspace();
     ~LinkedParticlesWorkspace() override;
@@ -29,12 +30,12 @@ public:
     bool assignNodeAsset(const vitru::StaticParticleAsset&, WorkspaceServices&);
 
 private:
-    enum NodeId { Master, Chest, Neck, Head, LeftArm, RightArm, LeftHand, RightHand,
-                  LeftStow, RightStow, Base, NodeCount };
-    enum class Page { Skeleton, Joint, Mesh };
-    enum class DisplayMode { Render, RenderAndCollision, Wireframe, Count };
-    enum SkeletonRow { SelectParticleRow, LoadMeshRow, ClearMeshRow,
-        RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, ReturnRow, SkeletonRowCount };
+    using DisplayMode = vitru::LinkedDisplay;
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink };
+    enum SkeletonRow {
+        SelectParticleRow, LoadMeshRow, ClearMeshRow,
+        RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
+    };
 
     // Match SINGLE_PARTICLE's 64-cell, +/-1 world and 16 radius steps.
     static constexpr float kParticleRadiusMax = 0.5f * (2.0f / 64.0f);
@@ -42,30 +43,32 @@ private:
     static constexpr float kParticleRadiusDefault = 0.5f * (kParticleRadiusMin + kParticleRadiusMax);
     static constexpr float kParticleRadiusStep = (kParticleRadiusMax - kParticleRadiusMin) / 16.0f;
     struct Visual;
-    struct Connection {
-        glm::vec3 joint{0}; // parent center -> pivot
-        glm::vec3 child{0}; // pivot -> child center
-    };
-    struct Node {
-        const char* name;
-        int parent;
-        Connection offset;
-        bool enabled = false;
-        std::unique_ptr<Visual> visual;
-        float radius = kParticleRadiusDefault;
-        bool radiusConfigured = false;
-        DisplayMode displayMode = DisplayMode::Render;
-        bool renderCage = true;
-    };
+    std::array<std::unique_ptr<Visual>, NodeCount> visuals;
+    States states{};
+    ParticleActuator3D draftDrive{};
+    int slot = 1, axis = 0, subIndex = 0;
+    std::string status;
+    std::filesystem::path project;
+    bool occupied = false, confirmLoad = false;
+    void refreshSlot();
+    void loadAssembly(WorkspaceServices&);
+    void saveAssembly();
+    void preview();
+    void resetPose();
+    void adjustPreview(int direction);
+    void adjustJoint(int direction);
+    void adjustPhysics(int direction);
+    void adjustSub(int direction);
+    bool editing() const;
+    int rowCount() const;
     struct Target { double x = 0, y = 0, radius = 0, depth = 1; };
-    std::array<Node, NodeCount> nodes;
     std::array<Target, NodeCount> targets{};
     TheArbiter* arbiter = nullptr;
-    int skeleton = 0, slice = 0, height = 0;
+    int skeleton = 0;
     int row = 0, selected = Master, candidate = Base;
     bool armed = false, picked = false, panel = false, loadRequested = false;
     Page page = Page::Skeleton;
-    Connection draft{};
+    ParticleJoint3D draft{};
     static constexpr float kOffsetStep = 0.001f;
     void camera(WorkspaceServices&) const;
     void select(int id);

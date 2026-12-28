@@ -1,54 +1,120 @@
 #include "renderer_Euclid.h"
 #include "LinkedParticlesWorkspace.h"
 #include "Camera.h"
+#include "StaticParticleAssetIO.h"
+#include "particleRotation.cuh"
+#include <glm/gtc/quaternion.hpp>
+#include <stdexcept>
 #include "Grid3DSelection.h"
 #include <GL/freeglut.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 
+using namespace std;
+using namespace glm;
+
 namespace {
-using Action = WorkspaceInputAction;
-using Layer = TheArbiter::ApplicationLayer;
-using glm::vec3;
-constexpr const char* modes[] = { "MS_TEST", "MS_NODE", "VEHICLE_NODE", "SHIP_NODE" };
-enum MenuCommand { PickNode = 100, Load = 200, Clear, Edit, Show, Cancel };
-std::string distanceLabel(float value) {
-    char text[32];
-    std::snprintf(text, sizeof(text), "%.3f", value);
-    return text;
-}
-std::string radiusLabel(float value) {
-    char text[32];
-    std::snprintf(text, sizeof(text), "%.4f", value);
-    return text;
-}
-void line(vec3 a, vec3 b) {
-    glBegin(GL_LINES);
-    glVertex3f(a.x,a.y,a.z);
-    glVertex3f(b.x,b.y,b.z);
-    glEnd();
-}
-void marker(vec3 p, vec3 color, float size) {
-    glPointSize(size);
-    glColor3f(color.x,color.y,color.z);
-    glBegin(GL_POINTS);
-    glVertex3f(p.x,p.y,p.z);
-    glEnd();
-}
+    using Action = WorkspaceInputAction;
+    using Layer = TheArbiter::ApplicationLayer;
+    using glm::vec3;
+
+    constexpr const char* modes[] = { "MS_TEST", "MS_NODE", "VEHICLE_NODE", "SHIP_NODE" };
+
+    enum MenuCommand { 
+        PickNode = 100, 
+        Load = 200, 
+        Clear, 
+        Edit, 
+        Show, 
+        Cancel, 
+        OpenPreview, 
+        OpenPhysics, 
+        SaveRig, 
+        ResetRig, 
+        BackPanel, 
+        Commit 
+    };
+
+    string distanceLabel(float value) {
+        char text[32];
+        snprintf(text, sizeof(text), "%.3f", value);
+        return text;
+    }
+
+    string radiusLabel(float value) {
+        char text[32];
+        snprintf(text, sizeof(text), "%.4f", value);
+        return text;
+    }
+
+    vec3 asVec(float3 a) { 
+        return { a.x,a.y,a.z }; 
+    }
+
+    float& component(float3& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : v.z; }
+    float& component(vitru::Vec3& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : v.z; }
+
+    string unitLabel(float value, JointKind3D kind) {
+        if (kind == JointKind3D::Fixed) return "FIXED";
+        if (kind == JointKind3D::Prismatic) return distanceLabel(value);
+        return std::to_string(int(round(value / vgjoint::rad))) + " DEG";
+    }
+
+    const char* jointNames[] = { "FIXED","REVOLUTE","PRISMATIC" };
+    const char* shapeNames[] = { "SPHERE","ELLIPSOID","CAPSULE Y" };
+    const char* axes[] = { "X","Y","Z" };
+
+    void line(vec3 a, vec3 b) {
+        glBegin(GL_LINES);
+        glVertex3f(a.x, a.y, a.z);
+        glVertex3f(b.x, b.y, b.z);
+        glEnd();
+    }
+
+    void marker(vec3 p, vec3 color, float size) {
+        glPointSize(size);
+        glColor3f(color.x, color.y, color.z);
+        glBegin(GL_POINTS);
+        glVertex3f(p.x, p.y, p.z);
+        glEnd();
+    }
 }
 
 struct LinkedParticlesWorkspace::Visual {
-    std::string name;
+    string name;
     float sourceRadius = 0;
     bool fill = false;
     EuclidRenderer::ParticleMesh base;
+
     struct Attachment {
         EuclidRenderer::ParticleMesh mesh;
-        vitru::SubLinkPreviewTransform rest;
+        vitru::SubLinkPreviewPose pose{};
         float scale = 1;
     };
-    std::array<Attachment, vitru::kSubLinkSlotCount> links;
+
+    array<Attachment, vitru::kSubLinkSlotCount> links;
+    vector<vitru::SubLinkDefinition> definitions;
+
+    static unique_ptr<Visual> upload(const vitru::StaticParticleAsset& asset, EuclidRenderer& renderer) {
+        auto model = make_unique<Visual>();
+        model->name = asset.name;
+        model->sourceRadius = asset.collision.radius;
+        model->fill = asset.anchor.fitMode == vitru::ParticleFitMode::Fill;
+
+        if (!asset.validate() || !(model->sourceRadius > 0) || !isfinite(model->sourceRadius) ||
+            !renderer.uploadStaticMesh(asset, model->base)) return {};
+
+        model->definitions = asset.subLinks;
+        for (auto& link : model->definitions) {
+            auto& part = model->links.at(link.slotIndex);
+            if (link.attachment && !renderer.uploadStaticMesh(*link.attachment, part.mesh)) return {};
+            part.scale = link.meshScale;
+            link.attachment.reset(); // VBO and immutable VSPA bytes already retained
+        }
+        return model;
+    }
+
     void draw(EuclidRenderer& renderer, float radius, bool selected, bool wireframe) const {
         // Keep the authored fit and uniformly scale the full VSPA assembly,
         // including attachment pivot/center offsets, about the particle center.
@@ -59,108 +125,188 @@ struct LinkedParticlesWorkspace::Visual {
         // selected. Keep the normal filled material pass; highlight wireframe
         // only in wireframe mode. The node selection ring is drawn separately.
         renderer.drawLinkedMesh(base, sourceRadius, fill, 1.0f, selected && wireframe, wireframe);
-        for (const auto& link : links) {
-            const auto& t = link.rest.centerOffset;
-            const auto& r = link.rest.restRotationDegrees;
+        for (const auto& def : definitions) {
+
+            const auto& link = links[def.slotIndex];
+            const auto pose = vitru::evaluateSubLinkPreview(def, link.pose);
+            const auto& t = pose.centerOffset;
+            const auto& m = pose.motionRotationDegrees;
+            const auto& r = pose.restRotationDegrees;
+
             glPushMatrix();
-            glTranslatef(t.x,t.y,t.z);
-            glRotatef(r.z,0,0,1);
-            glRotatef(r.y,0,1,0);
-            glRotatef(r.x,1,0,0);
-            renderer.drawLinkedMesh(link.mesh,sourceRadius,false,link.scale,false,wireframe);
+            glTranslatef(t.x, t.y, t.z);
+            glRotatef(m.z, 0, 0, 1);
+            glRotatef(m.y, 0, 1, 0);
+            glRotatef(m.x, 1, 0, 0);
+            glRotatef(r.z, 0, 0, 1);
+            glRotatef(r.y, 0, 1, 0);
+            glRotatef(r.x, 1, 0, 0);
+
+            renderer.drawLinkedMesh(link.mesh, sourceRadius, false, link.scale, false, wireframe);
             glPopMatrix();
         }
         glPopMatrix();
     }
 };
 
-// Parent-before-child order. A socket exists before its particle or mesh does.
-LinkedParticlesWorkspace::LinkedParticlesWorkspace() : nodes{{
-    {"COM/MASTER", -1, {}, true},
-    {"UPPER CHEST", Master, {}},
-    {"NECK", Chest, {}},
-    {"HEAD", Neck, {}},
-    {"LEFT ARM", Chest, {}},
-    {"RIGHT ARM", Chest, {}},
-    {"LEFT HAND", LeftArm, {}},
-    {"RIGHT HAND", RightArm, {}},
-    {"LEFT STOW", Chest, {}},
-    {"RIGHT STOW", Chest, {}},
-    {"BASE NODE", Master, {}}
-}} {}
+LinkedParticlesWorkspace::LinkedParticlesWorkspace() = default;
 LinkedParticlesWorkspace::~LinkedParticlesWorkspace() = default;
-bool LinkedParticlesWorkspace::initialize(WorkspaceServices& s) {
+
+bool LinkedParticlesWorkspace::initialize(WorkspaceServices & s) {
     arbiter = s.arbiter;
+    project = s.projectRoot.empty() ? filesystem::current_path() : s.projectRoot;
+    refreshSlot();
     return arbiter != nullptr;
 }
+
 bool LinkedParticlesWorkspace::active() const { return arbiter && arbiter->isActiveWorkspace(); }
-void LinkedParticlesWorkspace::camera(WorkspaceServices& s) const {
+
+void LinkedParticlesWorkspace::camera(WorkspaceServices & s) const {
     if (!s.camera || !arbiter) return;
     const auto mode = arbiter->isDomainSelection() ? CameraProcessor::CAM_STANDARD_3D_ORBIT :
         armed ? CameraProcessor::CAM_SINGLE_PARTICLE_WORKPLANE_LOCKED :
-                CameraProcessor::CAM_SINGLE_PARTICLE_ORBIT_CLOSE;
+        CameraProcessor::CAM_SINGLE_PARTICLE_ORBIT_CLOSE;
     if (s.camera->getBehaviorMode() != mode) s.camera->setBehaviorMode(mode);
 }
-void LinkedParticlesWorkspace::enter(WorkspaceServices& s) {
+
+void LinkedParticlesWorkspace::enter(WorkspaceServices & s) {
     arbiter = s.arbiter;
     row = 0;
     camera(s);
 }
+
 void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
     armed = picked = panel = loadRequested = false;
     page = Page::Skeleton;
+    resetPose();
+    confirmLoad = false;
     targets = {};
 }
+
 void LinkedParticlesWorkspace::shutdown() {
-    for (auto& node : nodes) node.visual.reset();
+    visuals = {};
+    for (auto& node : nodes) node.bundle.reset();
 }
-void LinkedParticlesWorkspace::update(const WorkspaceFrameContext&, WorkspaceServices&) {}
+
+void LinkedParticlesWorkspace::update(const WorkspaceFrameContext & frame, WorkspaceServices&) {
+    if (active() && (page == Page::Preview || page == Page::SubLink))
+        vitru::LinkedParticleAsset::advance(states, frame.deltaTime);
+}
+
+void LinkedParticlesWorkspace::refreshSlot() {
+    error_code ec;
+    occupied = std::filesystem::exists(vitru::vlpaFolder(project, slot), ec) || bool(ec);
+    confirmLoad = false;
+}
+
+void LinkedParticlesWorkspace::saveAssembly() {
+    std::string error;
+    if (vitru::saveVlpa(*this, project, slot, error)) status = "Saved MS_TEST " + to_string(slot) + " (rest pose)";
+    else status = "Save failed: " + error.substr(0, 74);
+    refreshSlot();
+}
+
+void LinkedParticlesWorkspace::loadAssembly(WorkspaceServices & s) {
+    if (!occupied) { status = "Empty slot"; return; }
+    if (!confirmLoad) { confirmLoad = true; return; }
+    confirmLoad = false;
+
+    try {
+        vitru::LinkedParticleAsset staged;
+        std::string error;
+        if (!vitru::loadVlpa(project, slot, staged, error)) throw runtime_error(error);
+        decltype(visuals) replacement{};
+        for (int i = 0; i < NodeCount; i++) {
+            const auto& bundle = staged.nodes[i].bundle;
+            if (!bundle) continue;
+            vitru::StaticParticleAsset asset;
+            vitru::StaticAssetOperationReport report;
+            const auto manifest = vitru::vlpaFolder(project, slot) / "particles" / to_string(i) / bundle->manifest;
+            if (!s.renderer || !vitru::readStaticParticleSource(manifest, asset, report) ||
+                !(replacement[i] = Visual::upload(asset, *s.renderer)))
+                throw runtime_error(std::string("VSPA error at ") + staged.nodes[i].name);
+        }
+
+        static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(staged);
+        visuals.swap(replacement);
+        resetPose();
+        targets = {};
+        loadRequested = false;
+        select(Master);
+        panel = true;
+        arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
+        status = "Loaded MS_TEST " + to_string(slot);
+    }
+
+    catch (const exception& e) {
+        status = "Load failed: " + string(e.what()).substr(0, 67);
+    }
+}
+void LinkedParticlesWorkspace::resetPose() {
+    states = {};
+    for (auto& v : visuals) if (v) for (auto& link : v->links) link.pose = {};
+}
+
+void LinkedParticlesWorkspace::preview() {
+    page = Page::Preview;
+    panel = true;
+    row = 0;
+    refreshSlot();
+}
+
+bool LinkedParticlesWorkspace::editing() const {
+    return page == Page::Joint || page == Page::Mesh || page == Page::Configure;
+}
 
 bool LinkedParticlesWorkspace::takeNodeLoad() {
     const bool requested = loadRequested;
     loadRequested = false;
     return requested;
 }
-bool LinkedParticlesWorkspace::assignNodeAsset(const vitru::StaticParticleAsset& asset, WorkspaceServices& s) {
+
+bool LinkedParticlesWorkspace::assignNodeAsset(const vitru::StaticParticleAsset & asset, WorkspaceServices & s) {
     if (!active() || !picked || page != Page::Skeleton || !s.renderer ||
-        !asset.validate() || !std::isfinite(asset.collision.radius) || asset.collision.radius <= 0) return false;
-    auto model = std::make_unique<Visual>();
-    model->name = asset.name;
-    model->sourceRadius = asset.collision.radius;
-    model->fill = asset.anchor.fitMode == vitru::ParticleFitMode::Fill;
-    if (!s.renderer->uploadStaticMesh(asset,model->base)) return false;
-    for (const auto& link : asset.subLinks) {
-        if (!link.attachment) continue;
-        auto& part = model->links.at(link.slotIndex);
-        if (!s.renderer->uploadStaticMesh(*link.attachment,part.mesh)) return false;
-        part.rest = vitru::evaluateSubLinkPreview(link,{});
-        part.scale = link.meshScale;
-    }
+        !asset.validate() || !isfinite(asset.collision.radius) || 
+        asset.collision.radius <= 0) return false;
+
+    auto bundle = vitru::captureVspa(asset);
+    if (!bundle) return false;
+
+    auto model = Visual::upload(asset, *s.renderer);
+    if (!model) return false;
+
     auto& node = nodes[selected];
     // First successful load adopts the asset radius unless the user already
     // set it. Subsequent mesh replacements and CLEAR MESH retain node settings.
     if (!node.radiusConfigured) {
-        node.radius = std::clamp(asset.collision.radius, kParticleRadiusMin, kParticleRadiusMax);
+        node.radius = clamp(asset.collision.radius, kParticleRadiusMin, kParticleRadiusMax);
         node.radiusConfigured = true;
     }
-    node.visual = std::move(model);
+
+    node.bundle = move(bundle);
+    visuals[selected] = move(model);
     return true;
 }
 
 void LinkedParticlesWorkspace::cycleChild(int direction) {
-    for (int n = 1; n <= NodeCount; ++n) {
+    for (int n = 1; n <= NodeCount; n++) {
         const int i = (candidate + n * direction + NodeCount) % NodeCount;
-        if (nodes[i].parent == selected) { candidate = i; return; }
+        if (nodes[i].parent == selected) { 
+            candidate = i; 
+            return; 
+        }
     }
     candidate = -1;
 }
-std::string LinkedParticlesWorkspace::childDirection(int id) const {
+
+string LinkedParticlesWorkspace::childDirection(int id) const {
     if (id < 0) return "NONE";
     if (id == Base) return "TO BASE";
-    std::string name = nodes[id].name;
-    std::replace(name.begin(), name.end(), ' ', '_');
+    string name = nodes[id].name;
+    replace(name.begin(), name.end(), ' ', '_');
     return "TO " + name;
 }
+
 void LinkedParticlesWorkspace::select(int id) {
     selected = id;
     candidate = 0;
@@ -171,135 +317,323 @@ void LinkedParticlesWorkspace::select(int id) {
     row = 0;
     page = Page::Skeleton;
 }
+
 void LinkedParticlesWorkspace::startEdit(int id) {
     if (id <= Master || id >= NodeCount) return;
     selected = nodes[id].parent;
     candidate = id;
     draft = nodes[id].offset;
+    draftDrive = nodes[id].drive;
     page = Page::Joint;
     panel = true;
     row = 0;
 }
+
+int LinkedParticlesWorkspace::rowCount() const {
+    if (arbiter->isDomainSelection()) return 3;
+    if (arbiter->isWorkspaceConfiguration()) return 4;
+    switch (page) {
+    case Page::Joint: return 4;
+    case Page::Mesh: return 5;
+    case Page::Configure: return 10;
+    case Page::Physics: return 6;
+    case Page::Preview: return 8;
+    case Page::SubLink: return 7;
+    default: return SkeletonRowCount;
+    }
+}
 bool LinkedParticlesWorkspace::available(int i) const {
     if (arbiter->isDomainSelection()) return i != 2 || skeleton == 0;
-    if (arbiter->isWorkspaceConfiguration()) return i != 2;
+    if (arbiter->isWorkspaceConfiguration()) return true;
+
+    const auto& node = nodes[selected];
     if (page == Page::Skeleton) {
-        if (i == ClearMeshRow) return nodes[selected].visual != nullptr;
+        if (i == ClearMeshRow) return visuals[selected] != nullptr;
         if (i == ChildNodeRow) return candidate >= 0;
     }
+    else if (page == Page::Configure) {
+        if (i == 0 && candidate == Base) return false;
+        if (i >= 1 && i <= 4) return draft.kind != JointKind3D::Fixed;
+    }
+    else if (page == Page::Physics) {
+        if (i >= 2 && i <= 4) return node.kind == CollisionKind3D::Ellipsoid ||
+            (i == 2 && node.kind == CollisionKind3D::Capsule);
+    }
+    else if (page == Page::Preview) {
+        if (i == 1) return node.offset.kind != JointKind3D::Fixed;
+        if (i == 2) return visuals[selected] && !visuals[selected]->definitions.empty();
+        if (i == 5) return !occupied;
+    }
+    else if (page == Page::SubLink) {
+        const auto& def = visuals[selected]->definitions[subIndex];
+        if (i >= 1 && i <= 3) return def.jointType == vitru::SubLinkJointType::Revolute && def.axisLimits[i - 1].enabled;
+        if (i == 4) return def.jointType == vitru::SubLinkJointType::Slide;
+    }
+
     return true;
 }
 void LinkedParticlesWorkspace::moveRow(int d) {
-    const int count = arbiter->isDomainSelection() ? 3 : arbiter->isWorkspaceConfiguration() ? 4 :
-        page == Page::Skeleton ? SkeletonRowCount : page == Page::Joint ? 4 : 5;
+    const int count = rowCount();
     do { row = (row + d + count) % count; } while (!available(row));
 }
-void LinkedParticlesWorkspace::back(WorkspaceServices& s) {
+void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
+    if (confirmLoad) { confirmLoad = false; return; }
+
     if (arbiter->isDomainSelection()) {
         arbiter->requestReturnToGlobalShell(TheArbiter::WorkspaceDomain::GRID_3D);
-    } else if (arbiter->isWorkspaceConfiguration()) {
+    }
+    else if (arbiter->isWorkspaceConfiguration()) {
         arbiter->setApplicationLayer(Layer::DOMAIN_SELECTION);
         row = 2;
-    } else if (page != Page::Skeleton) {
+    }
+    else if (page != Page::Skeleton) {
         panel = true;
-        if (page == Page::Mesh) { page = Page::Joint; row = 3; }
-        else { page = Page::Skeleton; row = ChildNodeRow; }
-    } else if (panel) panel = false;
+        if (page == Page::Configure) { page = Page::Mesh; row = 3; }
+        else if (page == Page::Mesh) { page = Page::Joint; row = 3; }
+        else if (page == Page::SubLink) { page = Page::Preview; row = 2; }
+        else {
+            row = page == Page::Physics ? PhysicsRow : page == Page::Preview ? PreviewRow : ChildNodeRow;
+            page = Page::Skeleton;
+            resetPose();
+        }
+    }
+    else if (panel) panel = false;
     else if (picked || armed) picked = armed = false;
-    else { arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); row = 3; }
+    else { 
+        arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); 
+        row = 3; refreshSlot(); 
+    }
     camera(s);
 }
-void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices& s) {
+void LinkedParticlesWorkspace::adjustJoint(int d) {
+    if (row == 0) {
+        draft.kind = JointKind3D((int(draft.kind) + d + 3) % 3);
+        draft.upper = draft.kind == JointKind3D::Fixed ? 0.f : draft.kind == JointKind3D::Revolute ? 90.f * vgjoint::rad : .025f;
+        draft.lower = -draft.upper;
+        draftDrive.maxSpeed = draft.kind == JointKind3D::Prismatic ? .05f : 90.f * vgjoint::rad;
+    }
+    else if (row == 1) draft.axis = (int(draft.axis) + d + 3) % 3;
+    else if (row <= 4) {
+        const bool rev = draft.kind == JointKind3D::Revolute;
+        const float step = rev ? vgjoint::rad : .001f, extent = rev ? 180.f * step : 1.f;
+        if (row == 2) draft.lower = clamp(draft.lower + d * step, -extent, 0.f);
+        if (row == 3) draft.upper = clamp(draft.upper + d * step, 0.f, extent);
+        if (row == 4) draftDrive.maxSpeed = clamp(draftDrive.maxSpeed + d * step, step, extent * 2);
+    }
+    else if (row < 8) {
+        auto& value = component(draft.restDegrees, row - 5);
+        value = std::clamp(value + d, -180.f, 180.f);
+    }
+}
+
+void LinkedParticlesWorkspace::adjustPhysics(int d) {
+    auto& n = nodes[selected];
+    if (row == 0) {
+        const float steps[] = { 1.f,10.f,100.f,1000.f };
+        n.mass = clamp(n.mass + d * steps[axis], 1.f, 1.e8f);
+    }
+    else if (row == 1) n.kind = CollisionKind3D((int(n.kind) + d + 3) % 3);
+    else if (row <= 4) {
+        auto& v = component(n.scale, row - 2);
+        v = std::clamp(v + .05f * d, .25f, 1.f);
+    }
+}
+
+void LinkedParticlesWorkspace::adjustPreview(int d) {
+    if (row == 0) {
+        int i = selected;
+        do { i = (i + d + NodeCount) % NodeCount; } while (!nodes[i].enabled);
+        select(i);
+        preview();
+    }
+
+    else if (row == 1) {
+        const auto& joint = nodes[selected].offset;
+        auto& target = states[selected].target;
+        target = vgjoint::limit(joint, target + d * (joint.kind == JointKind3D::Revolute ? vgjoint::rad : .001f));
+    }
+
+    else if (row == 4) { slot = (slot - 1 + d + 99) % 99 + 1; refreshSlot(); }
+}
+
+void LinkedParticlesWorkspace::adjustSub(int d) {
+    auto& v = *visuals[selected];
+
+    if (row == 0) {
+        const int count = int(v.definitions.size());
+        subIndex = (subIndex + d + count) % count;
+        return;
+    }
+
+    const auto& def = v.definitions[subIndex];
+    auto& pose = v.links[def.slotIndex].pose;
+    if (row <= 3) component(pose.rotationDegrees, row - 1) += float(d);
+    if (row == 4) pose.slide += d * .001f;
+    pose = vitru::clampSubLinkPreviewPose(def, pose);
+}
+
+void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
+    if (!available(row)) return;
+
     if (arbiter->isDomainSelection()) {
-        if (row == 0) vitru::cycleGrid3DWorkspace(*arbiter,d);
+        if (row == 0) vitru::cycleGrid3DWorkspace(*arbiter, d);
         if (row == 1) skeleton = (skeleton + d + 4) % 4;
-    } else if (arbiter->isWorkspaceConfiguration()) {
-        if (row == 0) slice = std::clamp(slice+d,-63,63);
-        if (row == 1) height = std::clamp(height+d,-63,63);
-    } else if (page == Page::Skeleton) {
+    }
+    else if (arbiter->isWorkspaceConfiguration()) {
+        if (row == 0) slice = std::clamp(slice + d, -63, 63);
+        if (row == 1) height = std::clamp(height + d, -63, 63);
+        if (row == 2) {
+            for (int k = 0; k < 99; ++k) {
+                slot = (slot - 1 + d + 99) % 99 + 1;
+                refreshSlot();
+                if (occupied) break;
+            }
+        }
+    }
+    else if (page == Page::Skeleton) {
         auto& node = nodes[selected];
         switch (row) {
         case SelectParticleRow: {
             int i = selected;
-            do { i = (i+d+NodeCount)%NodeCount; } while (!nodes[i].enabled);
+            do { i = (i + d + NodeCount) % NodeCount; } while (!nodes[i].enabled);
             select(i);
             break;
         }
         case RadiusRow:
-            node.radius = std::clamp(node.radius + d * kParticleRadiusStep,
-                kParticleRadiusMin, kParticleRadiusMax);
+            node.radius = clamp(node.radius + d * kParticleRadiusStep, kParticleRadiusMin, kParticleRadiusMax);
             node.radiusConfigured = true;
             break;
         case DisplayModeRow: {
             const int count = static_cast<int>(DisplayMode::Count);
-            node.displayMode = static_cast<DisplayMode>((static_cast<int>(node.displayMode)+d+count)%count);
+            node.displayMode = static_cast<DisplayMode>((static_cast<int>(node.displayMode) + d + count) % count);
             break;
         }
         case CageRow: node.renderCage = !node.renderCage; break;
         case ChildNodeRow: cycleChild(d); break;
         }
-    } else if (row < 3) {
+    }
+    else if (page == Page::Configure) adjustJoint(d);
+    else if (page == Page::Physics) adjustPhysics(d);
+    else if (page == Page::Preview) adjustPreview(d);
+    else if (page == Page::SubLink) adjustSub(d);
+    else if (row < 3) {
         auto& v = page == Page::Joint ? draft.joint : draft.child;
-        v[row] = std::clamp(v[row]+d*kOffsetStep,-1.0f,1.0f);
+        auto& value = component(v, row);
+        value = clamp(value + d * kOffsetStep, -1.0f, 1.0f);
     }
 }
-void LinkedParticlesWorkspace::advance(WorkspaceServices& s) {
+void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     if (!available(row)) return;
+
     if (arbiter->isDomainSelection()) {
         if (row == 2 && skeleton == 0) {
+            refreshSlot();
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
             row = 0;
         }
-    } else if (arbiter->isWorkspaceConfiguration()) {
+    }
+    else if (arbiter->isWorkspaceConfiguration()) {
+        if (row == 2) { loadAssembly(s); camera(s); return; }
         if (row == 3) {
             arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
             row = 0;
             armed = picked = panel = false;
             targets = {};
         }
-    } else if (page == Page::Skeleton) {
+    }
+    else if (page == Page::Skeleton) {
         switch (row) {
         case LoadMeshRow: loadRequested = true; break;
-        case ClearMeshRow: nodes[selected].visual.reset(); row = LoadMeshRow; break;
+        case ClearMeshRow: visuals[selected].reset(); nodes[selected].bundle.reset(); row = LoadMeshRow; break;
         case ChildNodeRow: startEdit(candidate); break;
-        case ReturnRow: panel = picked = false; row = 3;
+        case PhysicsRow: page = Page::Physics; row = 0; break;
+        case PreviewRow: preview(); break;
+        case ReturnRow: refreshSlot(); panel = picked = false; row = 3;
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); break;
         }
-    } else if (page == Page::Joint && row == 3) {
+    }
+    else if (page == Page::Joint && row == 3) {
         page = Page::Mesh;
         row = 0;
-    } else if (page == Page::Mesh && row == 3) {
-        // Commit both offsets together, then select the newly enabled child.
-        nodes[candidate].offset = draft;
-        nodes[candidate].enabled = true;
-        select(candidate);
-    } else if (page == Page::Mesh && row == 4) back(s);
+    }
+    else if (page == Page::Mesh && row == 3) {
+        page = Page::Configure;
+        row = candidate == Base ? 8 : 0;
+    }
+    else if (page == Page::Mesh && row == 4) back(s);
+    else if (page == Page::Configure) {
+        if (row == 8) {
+            auto& child = nodes[candidate];
+            child.offset = draft;
+            child.drive = draftDrive;
+            child.enabled = true;
+            select(candidate);
+        }
+        else if (row == 9) back(s);
+    }
+    else if (page == Page::Physics) {
+        if (row == 0) axis = (axis + 1) % 4;
+        if (row == 5) back(s);
+    }
+    else if (page == Page::Preview) {
+        if (row == 1) states[selected] = {};
+        if (row == 2) { page = Page::SubLink; subIndex = 0; row = 0; }
+        else if (row == 3) resetPose();
+        else if (row == 5) { saveAssembly(); row = 4; }
+        else if (row == 6) back(s);
+        else if (row == 7) {
+            back(s);
+            panel = picked = false;
+            arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
+            row = 3;
+            refreshSlot();
+        }
+    }
+    else if (page == Page::SubLink) {
+        auto& v = *visuals[selected];
+        auto& pose = v.links[v.definitions[subIndex].slotIndex].pose;
+        if (row >= 1 && row <= 3) component(pose.rotationDegrees, row - 1) = 0;
+        if (row == 4) pose.slide = 0;
+        if (row == 5) pose = {};
+        if (row == 6) back(s);
+    }
     camera(s);
 }
 
-bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent& e) const {
+bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) const {
     return (e.action == Action::Increase || e.action == Action::Decrease) &&
         ((arbiter->isWorkspaceConfiguration() && row < 2) ||
-        (active() && panel && (page == Page::Skeleton ? row == RadiusRow : row < 3)));
+            (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
+                page == Page::Configure ? row >= 2 && row <= 7 : page == Page::Preview ? row == 1 :
+                page == Page::Physics ? row != 1 && row < 5 : page == Page::SubLink ? row >= 1 && row <= 4 : row < 3)));
 }
-bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent& e, WorkspaceServices& s) {
+
+bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, WorkspaceServices & s) {
     if (!arbiter) return false;
     const auto a = e.action;
+    if (a == Action::Previous || a == Action::Next || a == Action::Decrease || a == Action::Increase) confirmLoad = false;
+    if (a == Action::Activate || a == Action::Increase || a == Action::Decrease || a == Action::Previous || a == Action::Next || a == Action::Back) status.clear();
     if (a == Action::Back) { back(s); return true; }
     if (active() && a == Action::Toggle && picked) { panel = !panel; return true; }
+
     if (active() && !panel) {
         if (a == Action::Activate) {
             if (page != Page::Skeleton) panel = true;
-            else { armed = !armed; picked = false; targets = {}; camera(s); }
+            else {
+                armed = !armed; 
+                picked = false; 
+                targets = {}; 
+                camera(s); 
+            }
             return true;
         }
         if (armed && a == Action::PointerDown && e.button == GLUT_LEFT_BUTTON) {
             int best = -1;
             double dist = 1.e20;
-            for (int i = 0; i < NodeCount; ++i) {
+            for (int i = 0; i < NodeCount; i++) {
                 const auto& t = targets[i];
                 if (t.radius <= 0) continue;
-                const double r = std::hypot(e.x-t.x,e.y-t.y);
+                const double r = hypot(e.x - t.x, e.y - t.y);
                 if (r <= t.radius && (r < dist || (r == dist && best >= 0 && t.depth < targets[best].depth))) {
                     dist = r; best = i;
                 }
@@ -309,14 +643,16 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent& e, Workspa
         }
         return false;
     }
+
     if (a == Action::Previous || a == Action::Next) moveRow(a == Action::Previous ? -1 : 1);
-    else if (a == Action::Decrease || a == Action::Increase) adjust(a == Action::Decrease ? -1 : 1,s);
+    else if (a == Action::Decrease || a == Action::Increase) adjust(a == Action::Decrease ? -1 : 1, s);
     else if (a == Action::Activate) advance(s);
     else return false;
+
     return true;
 }
 
-void LinkedParticlesWorkspace::render(const WorkspaceFrameContext& frame, WorkspaceServices& s) {
+void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, WorkspaceServices & s) {
     if (!s.renderer || !arbiter || !frame.displayEnabled) return;
     auto& renderer = *s.renderer;
     if (arbiter->isDomainSelection()) { renderer.displayWorkspaceGrid3D(); return; }
@@ -324,45 +660,46 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext& frame, Worksp
     if (w <= 0 || h <= 0) return;
     const float box = static_cast<float>(renderer.getSimBoxSize());
     // Same slice spacing as EuclidRenderer::workplaneZ, regardless of grid preset.
-    const vec3 origin(0,height*box/128.f,slice*box/128.f);
+    const vec3 origin(0, height * box / 128.f, slice * box / 128.f);
     const bool setup = arbiter->isWorkspaceConfiguration();
-    const bool editing = page != Page::Skeleton;
-    std::array<vec3,NodeCount> centers{}, pivots{};
-    std::array<bool,NodeCount> visible{};
-    visible[Master] = true;
-    centers[Master] = origin;
-    for (int i = 1; i < NodeCount; ++i) {
+    const bool editing = this->editing();
+    const auto poses = evaluate(make_float3(origin.x, origin.y, origin.z), states, editing ? candidate : -1, &draft);
+    array<vec3, NodeCount> centers{}, pivots{};
+    array<bool, NodeCount> visible{};
+    array<mat4, NodeCount> rotations{};
+
+    for (int i = 0; i < NodeCount; i++) {
         const bool preview = editing && candidate == i;
-        const auto& node = nodes[i];
-        const auto& pose = preview ? draft : node.offset;
-        visible[i] = !setup && (node.enabled || (preview && page == Page::Mesh));
-        pivots[i] = centers[node.parent] + pose.joint;
-        centers[i] = pivots[i] + pose.child;
+        visible[i] = i == Master || (!setup && (nodes[i].enabled || (preview && page != Page::Joint)));
+        centers[i] = asVec(poses[i].center);
+        pivots[i] = asVec(poses[i].pivot);
+        const auto q = poses[i].orientation;
+        rotations[i] = glm::mat4_cast(glm::quat(q.w, q.x, q.y, q.z));
     }
 
     glPushAttrib(GL_ALL_ATTRIB_BITS);
-    glViewport(0,0,w,h);
+    glViewport(0, 0, w, h);
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
     glLoadIdentity();
-    const float aspect = float(w)/h;
+    const float aspect = float(w) / h;
     // Leave room for the panel and the runtime banner without changing pick coordinates.
-    if (!setup && panel) glTranslatef(.30f,0,0);
+    if (!setup && panel) glTranslatef(.30f, 0, 0);
     const float fov = renderer.getFOV();
-    gluPerspective(fov,aspect,.002,200);
+    gluPerspective(fov, aspect, .002, 200);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
-    const float zoom = frame.particleWorkspaceZs/256.f;
+    const float zoom = frame.particleWorkspaceZs / 256.f;
     // Keep the previous 45-degree framing while matching the shader's FOV.
     const float framing = std::tan(22.5f * .01745329252f) / std::tan(fov * .00872664626f);
     const float distance = (setup ? box * 1.65f : .56f) * zoom * framing;
-    glTranslatef(0,0,-distance);
+    glTranslatef(0, 0, -distance);
     if (!armed) {
-        glRotatef(frame.phiRad*57.29578f,1,0,0);
-        glRotatef(frame.thetaRad*57.29578f,0,1,0);
+        glRotatef(frame.phiRad * 57.29578f, 1, 0, 0);
+        glRotatef(frame.thetaRad * 57.29578f, 0, 1, 0);
     }
-    if (!setup) glTranslatef(0,-origin.y,-origin.z);
+    if (!setup) glTranslatef(0, -origin.y, -origin.z);
     glEnable(GL_DEPTH_TEST);
     renderer.displayWorkspaceGrid3D();
     if (setup || armed) renderer.drawLinkedWorkplane(slice);
@@ -373,100 +710,200 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext& frame, Worksp
     glDisable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
-    for (int i = 0; i < NodeCount; ++i) {
+
+    for (int i = 0; i < NodeCount; i++) {
         if (!visible[i]) continue;
         const auto& node = nodes[i];
         const auto p = centers[i];
-        const bool focus = !setup && picked &&
-            (editing ? page == Page::Mesh && i == candidate : i == selected);
+        const bool focus = !setup && picked && (editing ? page != Page::Joint && i == candidate : i == selected);
         const bool wireframe = !setup && node.displayMode == DisplayMode::Wireframe;
-        const bool hasMesh = !setup && node.visual != nullptr;
-        const float4 color = i == Base ? make_float4(0,1,.25f,1) :
-            i >= LeftHand ? make_float4(0,.25f,1,1) : make_float4(1,0,0,1);
+        const bool hasMesh = !setup && visuals[i] != nullptr;
+
+        const float4 color = 
+            i == Base ? make_float4(0, 1, .25f, 1) : i >= LeftHand ? make_float4(0, .25f, 1, 1) : make_float4(1, 0, 0, 1);
+
         ParticleProxy3D proxy;
-        proxy.position = make_float4(p.x,p.y,p.z,1);
+        proxy.position = make_float4(p.x, p.y, p.z, 1);
         proxy.radius = node.radius;
+
         if (hasMesh) {
             glPushMatrix();
-            glTranslatef(p.x,p.y,p.z);
-            node.visual->draw(renderer, node.radius, focus, wireframe);
+            glTranslatef(p.x, p.y, p.z);
+            glMultMatrixf(value_ptr(rotations[i]));
+            visuals[i]->draw(renderer, node.radius, focus, wireframe);
             glPopMatrix();
         }
-        renderer.drawLinkedParticle(proxy, color, focus, wireframe, !hasMesh,
-            !setup && node.displayMode == DisplayMode::RenderAndCollision,
-            !setup && node.renderCage);
+
+        const auto shape = node.collision(poses[i]);
+        const bool show = !setup && node.displayMode == DisplayMode::RenderAndCollision;
+        const bool shaped = !setup && shape.kind != CollisionKind3D::Sphere;
+        renderer.drawLinkedParticle(proxy, color, focus, wireframe, !hasMesh, show && !shaped, false);
+
+        if (!setup && (node.renderCage || (show && shaped))) {
+            glPushMatrix();
+            glTranslatef(p.x, p.y, p.z);
+            glMultMatrixf(glm::value_ptr(rotations[i]));
+            proxy.position = make_float4(0, 0, 0, 1);
+            if (node.renderCage) renderer.drawLinkedParticle(proxy, color, false, false, false, false, true);
+
+            if (show && shaped) {
+                glPushAttrib(GL_ALL_ATTRIB_BITS);
+                glUseProgram(0);
+                glDisable(GL_LIGHTING);
+                glDisable(GL_TEXTURE_2D);
+                glDisable(GL_DEPTH_TEST);
+                glColor3f(.15f, .95f, 1.f);
+                glLineWidth(1.4f);
+                const auto a = vgrotation::axes(shape, node.radius);
+                if (shape.kind == CollisionKind3D::Ellipsoid) {
+                    glScalef(a.x, a.y, a.z);
+                    glutWireSphere(1, 16, 12);
+                }
+                else {
+                    const float half = node.radius - a.x;
+
+                    for (int side : {-1, 1}) {
+                        glPushMatrix();
+                        glTranslatef(0, side * half, 0);
+
+                        for (int ring = 0; ring < 6; ring++) {
+                            const float lat = ring * 1.57079633f / 6;
+                            glBegin(GL_LINE_LOOP);
+
+                            for (int k = 0; k < 24; k++) {
+                                const float angle = k * 6.2831853f / 24;
+                                glVertex3f(
+                                    a.x * cos(lat) * cos(angle), 
+                                    side * a.x * sin(lat),
+                                    a.x * cos(lat) * sin(angle)
+                                );
+                            }
+                            glEnd();
+                        }
+
+                        for (int k = 0; k < 12; k++) {
+                            const float angle = k * 6.2831853f / 12;
+                            glBegin(GL_LINE_STRIP);
+
+                            for (int ring = 0; ring <= 6; ring++) {
+                                const float lat = ring * 1.57079633f / 6;
+                                glVertex3f(
+                                    a.x * cos(lat) * cos(angle), 
+                                    side * a.x * sin(lat),
+                                    a.x * cos(lat) * sin(angle)
+                                );
+                            }
+
+                            glEnd();
+                        }
+                        glPopMatrix();
+                    }
+
+                    for (int k = 0; k < 12; k++) {
+                        float angle = k * 6.2831853f / 12;
+                        float x = a.x * cos(angle), z = a.x * sin(angle);
+                        line({x, -half, z}, {x, half, z});
+                    }
+                }
+                glPopAttrib();
+            }
+            glPopMatrix();
+        }
     }
+
     glUseProgram(0);
     glDisable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
     glDisable(GL_POINT_SPRITE_ARB);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_POINT_SMOOTH);
     glLineWidth(2);
-    for (int i = 1; i < NodeCount; ++i) {
+
+    for (int i = 1; i < NodeCount; i++) {
         const bool preview = editing && i == candidate;
         if (!visible[i] && !preview) continue;
-        if (preview) glColor3f(1,.8f,.2f);
-        else glColor3f(.67f,.74f,.84f);
-        line(centers[nodes[i].parent],pivots[i]);
+        if (preview) glColor3f(1, .8f, .2f);
+        else glColor3f(.67f, .74f, .84f);
+        line(centers[nodes[i].parent], pivots[i]);
+
         if (visible[i]) {
-            if (preview) glColor3f(.3f,1,.65f);
-            line(pivots[i],centers[i]);
+            if (preview) glColor3f(.3f, 1, .65f);
+            line(pivots[i], centers[i]);
         }
-        marker(pivots[i],{1,.85f,.12f},7);
+        marker(pivots[i], { 1,.85f,.12f }, 7);
     }
+
+    if ((page == Page::Preview || page == Page::SubLink) && visuals[selected]) {
+        const auto& model = *visuals[selected];
+        const float ratio = nodes[selected].radius / model.sourceRadius;
+
+        for (const auto& def : model.definitions) {
+            const auto t = vitru::evaluateSubLinkPreview(def, model.links[def.slotIndex].pose);
+
+            for (const auto& e : def.emitters) if (e.enabled) {
+                const auto world = vitru::linkedEmitter(poses[selected], ratio, t, e);
+                const vec3 from = asVec(world.position);
+                marker(from, { 1,.63f,.15f }, 5);
+                line(from, from + nodes[selected].radius * asVec(world.direction));
+            }
+        }
+    }
+
     if (visible[Base]) {
-        glColor3f(.22f,.65f,.44f);
-        line(centers[Base]-vec3(.065f,0,0),centers[Base]+vec3(.065f,0,0));
-        line(centers[Base]-vec3(0,0,.065f),centers[Base]+vec3(0,0,.065f));
+        glColor3f(.22f, .65f, .44f);
+        line(centers[Base] - vec3(.065f, 0, 0), centers[Base] + vec3(.065f, 0, 0));
+        line(centers[Base] - vec3(0, 0, .065f), centers[Base] + vec3(0, 0, .065f));
     }
+
     // Project the selected particle sphere into screen space for picking.
     GLdouble model[16], projection[16];
     GLint viewport[4];
-    glGetDoublev(GL_MODELVIEW_MATRIX,model);
-    glGetDoublev(GL_PROJECTION_MATRIX,projection);
-    glGetIntegerv(GL_VIEWPORT,viewport);
+    glGetDoublev(GL_MODELVIEW_MATRIX, model);
+    glGetDoublev(GL_PROJECTION_MATRIX, projection);
+    glGetIntegerv(GL_VIEWPORT, viewport);
     targets = {};
-    for (int i = 0; i < NodeCount; ++i) {
+
+    for (int i = 0; i < NodeCount; i++) {
         if (!visible[i]) continue;
         const auto p = centers[i];
-        const bool focus = !setup && picked &&
-            (editing ? page == Page::Mesh && i == candidate : i == selected);
-        if (focus && nodes[i].visual && nodes[i].displayMode != DisplayMode::Wireframe) {
+        const bool focus = !setup && picked && (editing ? page != Page::Joint && i == candidate : i == selected);
+
+        if (focus && visuals[i] && nodes[i].displayMode != DisplayMode::Wireframe) {
             // Camera-facing selection ring outside the proxy. It leaves the
             // shaded VSPA surface and the independent cage toggle intact.
-            const vec3 right = glm::normalize(vec3(model[0],model[4],model[8]));
-            const vec3 up = glm::normalize(vec3(model[1],model[5],model[9]));
+            const vec3 right = normalize(vec3(model[0], model[4], model[8]));
+            const vec3 up = normalize(vec3(model[1], model[5], model[9]));
             const float r = nodes[i].radius * 1.45f;
-            glColor3f(1,.64f,.1f);
+            glColor3f(1, .64f, .1f);
             glLineWidth(1.5f);
             glBegin(GL_LINE_LOOP);
+
             for (int k = 0; k < 64; ++k) {
                 const float a = k * (6.28318530718f / 64);
-                const vec3 q = p + r * (std::cos(a)*right + std::sin(a)*up);
-                glVertex3f(q.x,q.y,q.z);
+                const vec3 q = p + r * (cos(a) * right + sin(a) * up);
+                glVertex3f(q.x, q.y, q.z);
             }
+
             glEnd();
         }
+
         Target t;
-        if (armed && gluProject(p.x,p.y,p.z,model,projection,viewport,&t.x,&t.y,&t.depth)
-            && t.depth >= 0 && t.depth <= 1) {
-            t.y = h-t.y;
-            const double ex = model[0]*p.x + model[4]*p.y + model[8]*p.z + model[12];
-            const double ey = model[1]*p.x + model[5]*p.y + model[9]*p.z + model[13];
-            const double ez = model[2]*p.x + model[6]*p.y + model[10]*p.z + model[14];
-            const double distanceToEye = std::sqrt(ex*ex + ey*ey + ez*ez);
-            t.radius = std::max(12.0, .5*h*nodes[i].radius /
-                (std::max(distanceToEye, .002)*std::tan(fov*.00872664626f)));
+        if (armed && gluProject(p.x, p.y, p.z, model, projection, viewport, &t.x, &t.y, &t.depth) && t.depth >= 0 && t.depth <= 1) {
+            t.y = h - t.y;
+            const double ex = model[0] * p.x + model[4] * p.y + model[8] * p.z + model[12];
+            const double ey = model[1] * p.x + model[5] * p.y + model[9] * p.z + model[13];
+            const double ez = model[2] * p.x + model[6] * p.y + model[10] * p.z + model[14];
+            const double distanceToEye = sqrt(ex * ex + ey * ey + ez * ez);
+            t.radius = std::max(12.0, .5 * h * nodes[i].radius / (std::max(distanceToEye, .002) * tan(fov * .00872664626f)));
             targets[i] = t;
         }
     }
     // Highlight the joint on top of the particle even at the default zero offset.
     if (editing && page == Page::Joint) {
-        marker(pivots[candidate],{1,.64f,.1f},19);
-        marker(pivots[candidate],{.04f,.07f,.13f},14);
-        marker(pivots[candidate],{1,.85f,.12f},9);
+        marker(pivots[candidate], { 1,.64f,.1f }, 19);
+        marker(pivots[candidate], { .04f,.07f,.13f }, 14);
+        marker(pivots[candidate], { 1,.85f,.12f }, 9);
     }
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
@@ -480,8 +917,8 @@ WorkspacePresentation LinkedParticlesWorkspace::buildLayer1TransitionPresentatio
 WorkspacePresentation LinkedParticlesWorkspace::buildLayer1Presentation() const {
     auto p = vitru::grid3DSelectionPanel("LINKED_PARTICLES", row == 0);
     auto& list = p.sections.front().rows;
-    list.push_back({"[2]: SKELETON NODE",modes[skeleton],true,row == 1});
-    list.push_back({"[3]: PRESS E TO CONFIGURE SIM","",skeleton == 0,row == 2 && skeleton == 0});
+    list.push_back({ "[2]: SKELETON NODE",modes[skeleton],true,row == 1 });
+    list.push_back({ "[3]: PRESS E TO CONFIGURE SIM","",skeleton == 0,row == 2 && skeleton == 0 });
     p.statusLine = skeleton == 0 ? "MS_TEST - FIXED PLATFORM" : "RESERVED - SELECT MS_TEST";
     p.statusTone = skeleton == 0 ? WorkspaceStatusTone::Ready : WorkspaceStatusTone::Warning;
     p.footerLine1 = "W/S: Select list    A/D: Change value";
@@ -496,76 +933,161 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
     p.footerLine1 = "W/S: Select    A/D: Change value    E: Activate";
     p.footerLine2 = "Q: Back one layer";
     WorkspacePanelSection list;
+
     int nextRow = 0;
-    auto section = [&](std::string heading) {
-        p.sections.push_back(std::move(list));
+    auto section = [&](string heading) {
+        p.sections.push_back(move(list));
         list = {};
-        list.heading = std::move(heading);
+        list.heading = move(heading);
     };
-    auto add = [&](std::string label, std::string value = {}) {
+
+    auto add = [&](string label, string value = {}) {
         const int i = nextRow++;
-        list.rows.push_back({"[" + std::to_string(i+1) + "]: " + label,value,available(i),row == i && available(i)});
+        list.rows.push_back({ "[" + to_string(i + 1) + "]: " + label,value,available(i), row == i && available(i) });
     };
+
     if (arbiter->isWorkspaceConfiguration()) {
         p.workspaceName = "LAYER 2 -> GRID_3D MODE CONFIGURATION";
         p.layerLabel = "MODE: LINKED_PARTICLES";
-        add("Z-POSITION",std::to_string(slice));
-        add("Y-POSITION",std::to_string(height));
-        add("LOAD LINKED_PARTICLE ASSET","DISABLED");
+        add("Z-POSITION", to_string(slice));
+        add("Y-POSITION", to_string(height));
+        add("LOAD LINKED_PARTICLE ASSET", to_string(slot) + (occupied ? " / MS_TEST" : " / EMPTY"));
         add("PRESS E TO CONFIGURE SIM");
-        p.statusLine = "MS_TEST - XY PLANE / MASTER NODE";
-    } else {
+
+        p.statusLine = 
+            confirmLoad ? "E AGAIN TO REPLACE CURRENT RIG / Q CANCEL" : !status.empty() ? status : "MS_TEST - A/D CYCLES SAVED SLOTS";
+        if (confirmLoad || !status.empty()) p.statusTone = WorkspaceStatusTone::Warning;
+    }
+    else {
         p.panelLayout = WorkspacePanelLayout::SubLayer;
         p.subLayerPanelLayout = WorkspaceSubLayerPanelLayout::SubLinkPreview;
         p.panelVisible = panel;
         p.workspaceName = "LINKED_PARTICLES MODE";
-        p.subLayerLabel = "SUB-LAYER_" + std::to_string(static_cast<int>(page)) + " PANEL";
+        p.subLayerLabel = "SUB-LAYER_" + to_string(static_cast<int>(page)) + " PANEL";
         p.footerLine2 = "TAB: Hide panel    Q: Back";
         auto& hud = p.runtimeStatus;
         hud.visible = true;
         hud.titleLine = "LAYER 3 -> LINKED_PARTICLES / MS_TEST";
         hud.contextLine = p.subLayerLabel;
         hud.objectLine = std::string("MASTER: COM    NODE: ") + nodes[selected].name;
+
         hud.helpLine = panel ? p.footerLine1 + "    TAB: Hide    Q: Back" :
             armed ? "LMB: Select node    E: Cancel    Q: Back" :
             picked ? "TAB: Open panel    RMB: Node menu    E: Select again    Q: Back" :
-                     "E: Arm node selection    Q: Configuration";
+            "E: Arm node selection    Q: Configuration";
+
+        if (!status.empty()) hud.objectLine = status;
+
         if (page == Page::Skeleton) {
             p.panelContextLine = "MS_TEST - SKELETON";
             list.heading = "Particle and connection";
             const auto& node = nodes[selected];
-            add("SELECT PARTICLE",node.name);
-            add("LOAD STATIC PARTICLE",node.visual ? node.visual->name.substr(0,22) : "NONE");
+            add("SELECT PARTICLE", node.name);
+            add("LOAD STATIC PARTICLE", visuals[selected] ? visuals[selected]->name.substr(0, 22) : "NONE");
             add("CLEAR MESH");
             section("Particle Setup:");
-            add("ADJUST PARTICLE RADIUS",radiusLabel(node.radius));
-            add("DISPLAY MODE",node.displayMode == DisplayMode::Wireframe ? "WIREFRAME" :
-                node.displayMode == DisplayMode::RenderAndCollision ? "RENDER + COLLISION" : "RENDER");
-            add("RENDER CAGE",node.renderCage ? "ON" : "OFF");
+            add("ADJUST PARTICLE RADIUS", radiusLabel(node.radius));
+            add("DISPLAY MODE", 
+                node.displayMode == DisplayMode::Wireframe ? "WIREFRAME" : node.displayMode == DisplayMode::RenderAndCollision ? "RENDER + COLLISION" : "RENDER");
+            add("RENDER CAGE", node.renderCage ? "ON" : "OFF");
             section("Next Sub-Layer:");
-            add("CHILD NODE",childDirection(candidate));
+            add("CHILD NODE", childDirection(candidate));
+            add("MASS AND COLLISION");
+            add("PREVIEW / SAVE ASSEMBLY");
             section("Prev Layer:");
             add("RETURN TO CONFIGURATION");
-        } else {
+        }
+        else if (page == Page::Configure) {
+            p.panelContextLine = "MS_TEST - JOINT CONFIGURATION";
+            list.heading = std::string(nodes[selected].name) + " -> " + nodes[candidate].name;
+            add("JOINT TYPE", jointNames[int(draft.kind)]);
+            add("LOCAL AXIS", axes[draft.axis]);
+            add("MIN", unitLabel(draft.lower, draft.kind));
+            add("MAX", unitLabel(draft.upper, draft.kind));
+            add("MAX SPEED / S", unitLabel(draftDrive.maxSpeed, draft.kind));
+            section("Child rest orientation (degrees)");
+            add("PITCH", to_string(int(draft.restDegrees.x)));
+            add("YAW", to_string(int(draft.restDegrees.y)));
+            add("ROLL", to_string(int(draft.restDegrees.z)));
+            section("Connection");
+            add("COMMIT JOINT");
+            add("MESH NODE");
+        }
+        else if (page == Page::Physics) {
+            p.panelContextLine = "MS_TEST - PARTICLE PROPERTIES";
+            const auto& n = nodes[selected];
+            list.heading = n.name;
+            add("MASS KG", to_string(int(n.mass)) + " / STEP " + to_string(int(pow(10, axis))));
+            add("COLLISION SHAPE", shapeNames[int(n.kind)]);
+            const auto shape = n.collision({});
+            add(n.kind == CollisionKind3D::Capsule ? "CAP RADIUS X/Z" : "SCALE X", distanceLabel(shape.scale.x));
+            add("SCALE Y", distanceLabel(shape.scale.y));
+            add("SCALE Z", distanceLabel(shape.scale.z));
+            add("SKELETON");
+            p.footerLine2 = "E: Change mass step    Q: Back    Collision axes have a 0.0039 floor";
+        }
+        else if (page == Page::Preview) {
+            p.panelContextLine = "MS_TEST - KINEMATIC PREVIEW";
+            const auto& node = nodes[selected];
+            const auto kind = node.offset.kind;
+            list.heading = "Actuator";
+            add("PARTICLE", node.name);
+            const auto& state = states[selected];
+            add(jointNames[int(kind)], kind == JointKind3D::Fixed ? "LOCKED" : unitLabel(state.position, kind) + " / " + unitLabel(state.target, kind));
+            add("SUB-LINKS / EMITTERS");
+            add("RESET ALL");
+            section("Save linked particle");
+            add("OUTPUT SLOT", to_string(slot) + (occupied ? " / IN USE" : " / EMPTY"));
+            add("SAVE VLPA");
+            section("Return");
+            add("SKELETON");
+            add("CONFIGURATION / LOAD");
+            p.footerLine2 = "Current / target    E: Reset joint    VLPA saves rest pose";
+        }
+        else if (page == Page::SubLink) {
+            p.panelContextLine = "MS_TEST - SUB-LINK PREVIEW";
+
+            const auto& v = *visuals[selected];
+            const auto& def = v.definitions[subIndex];
+            const auto pose = v.links[def.slotIndex].pose;
+
+            list.heading = nodes[selected].name;
+            add("SELECT SUB-LINK", vitru::subLinkSlotName(def.slotIndex));
+
+            for (int k = 0; k < 3; k++) {
+                auto r = pose.rotationDegrees;
+                add(k == 0 ? "PITCH" : k == 1 ? "YAW" : "ROLL", available(k + 1) ? to_string(int(component(r, k))) + " DEG" : "NONE");
+            }
+
+            add("SLIDE", available(4) ? distanceLabel(pose.slide) : "NONE");
+            add("RESET SUB-LINK");
+            add("ASSEMBLY PREVIEW");
+        }
+        else {
             const bool joint = page == Page::Joint;
             p.panelContextLine = joint ? "MS_TEST - JOINT NODE" : "MS_TEST - MESH NODE";
-            const std::string connection = std::string(nodes[selected].name) + " -> " + childDirection(candidate);
+            const string connection = string(nodes[selected].name) + " -> " + childDirection(candidate);
+
             hud.objectLine = connection;
-            list.heading = std::string(joint ? "{JOINT: " : "{MESH: ") + connection + "}";
+            list.heading = string(joint ? "{JOINT: " : "{MESH: ") + connection + "}";
             section(joint ? "Offset joint node:" : "Offset Mesh Particle:");
             const auto& v = joint ? draft.joint : draft.child;
-            add("X OFFSET",distanceLabel(v.x));
-            add("Y OFFSET",distanceLabel(v.y));
-            add("Z OFFSET",distanceLabel(v.z));
+
+            add("X OFFSET", distanceLabel(v.x));
+            add("Y OFFSET", distanceLabel(v.y));
+            add("Z OFFSET", distanceLabel(v.z));
             section("Next/Prev Sub-layer:");
+
             if (joint) {
-                add("CHILD MESH",nodes[candidate].name);
-            } else {
+                add("CHILD MESH", nodes[candidate].name);
+            }
+            else {
                 add("SET JOINT CONFIGURATION");
-                add("JOINT CHILD NODE",nodes[selected].name);
+                add("JOINT CHILD NODE", nodes[selected].name);
             }
         }
     }
+
     p.sections.push_back(std::move(list));
     return p;
 }
@@ -573,33 +1095,82 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
 WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
     WorkspaceMenuPresentation menu;
     if (!active() || panel || !picked) return menu;
+
     auto& items = menu.items;
     if (page != Page::Skeleton) {
-        items.push_back({"Show connection panel",Show,true});
-        items.push_back({"Discard connection edit",Cancel,true});
+        items.push_back({ "Show current panel",Show,true });
+        if (editing()) {
+            if (page == Page::Configure) items.push_back({ "Commit joint",Commit,true });
+            items.push_back({ "Discard connection edit",Cancel,true });
+        }
+        else {
+            if (page == Page::Preview) {
+                items.push_back({ "Reset all joints and sub-links",ResetRig,true });
+                items.push_back({ "Save rest pose in selected slot",SaveRig,!occupied });
+            }
+            items.push_back({ "Previous panel",BackPanel,true });
+        }
         return menu;
     }
-    items.push_back({"MS_TEST - Select particle",0,false});
-    for (int i = 0; i < NodeCount; ++i)
-        if (nodes[i].enabled) items.push_back({std::string(i == selected ? "* " : "  ") + nodes[i].name,PickNode+i,true});
-    items.push_back({"Load / replace static particle",Load,true});
-    items.push_back({"Clear mesh",Clear,nodes[selected].visual != nullptr});
-    items.push_back({"Edit parent connection",Edit,selected != Master});
-    items.push_back({"Open skeleton panel",Show,true});
+
+    items.push_back({ "MS_TEST - Select particle",0,false });
+
+    for (int i = 0; i < NodeCount; i++)
+        if (nodes[i].enabled) items.push_back({string(i == selected ? "* " : "  ") + nodes[i].name, PickNode + i, true});
+
+    items.push_back({ "Load / replace static particle",Load,true });
+    items.push_back({ "Clear mesh",Clear,visuals[selected] != nullptr });
+    items.push_back({ "Edit parent connection",Edit,selected != Master });
+    items.push_back({ "Mass and collision",OpenPhysics,true });
+    items.push_back({ "Preview / save assembly",OpenPreview,true });
+    items.push_back({ "Open skeleton panel",Show,true });
+
     return menu;
 }
-bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices& s) {
+
+bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices & s) {
     if (!active() || panel || !picked) return false;
-    if (command == Show) { panel = true; return true; }
+
+    if (command == Show) { 
+        panel = true; 
+        return true; 
+    }
+
     if (page != Page::Skeleton) {
-        if (command != Cancel) return false;
+        if (command == BackPanel) { 
+            back(s); return true; 
+        }
+        if (page == Page::Preview && command == ResetRig) { 
+            resetPose(); 
+            return true; 
+        }
+        if (page == Page::Preview && command == SaveRig && !occupied) {
+            saveAssembly(); 
+            panel = true; 
+            row = 4; return true;
+        }
+        if (page == Page::Configure && command == Commit) { 
+            panel = true; 
+            row = 8; 
+            advance(s); 
+            return true; 
+        }
+
+        if (command != Cancel || !editing()) return false;
         page = Page::Skeleton; row = ChildNodeRow; return true;
     }
-    if (command >= PickNode && command < PickNode+NodeCount && nodes[command-PickNode].enabled)
-        select(command-PickNode);
+
+    if (command >= PickNode && command < PickNode + NodeCount && nodes[command - PickNode].enabled) select(command - PickNode);
+    else if (command == OpenPhysics) { panel = true; page = Page::Physics; row = 0; }
+    else if (command == OpenPreview) preview();
     else if (command == Load) loadRequested = true;
-    else if (command == Clear) { nodes[selected].visual.reset(); row = 0; }
+    else if (command == Clear) { 
+        visuals[selected].reset(); 
+        nodes[selected].bundle.reset(); 
+        row = 0;
+    }
     else if (command == Edit && selected != Master) startEdit(selected);
     else return false;
+
     return true;
 }

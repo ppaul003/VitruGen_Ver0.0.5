@@ -1322,3 +1322,41 @@ uint ParticleSystem::addSphere(
 	
 	return writtenCount;
 }
+
+// Parent-first forward kinematics. No device writes or per-node GPU reads.
+ParticlePose3D KinematicParticle3D::evaluate(const ParticlePose3D& p, float position) const {
+	using vgrotation::rotate;
+	const auto& j = offset;
+	const auto axis = vgjoint::direction(j.axis);
+	const float q = vgjoint::limit(j, position);
+	const float slide = j.kind == JointKind3D::Prismatic ? q : 0.f;
+	const float angle = j.kind == JointKind3D::Revolute ? q : 0.f;
+
+	auto rotation = [](float3 a, float radians) {
+		return make_float4(a * sinf(.5f * radians), cosf(.5f * radians));
+	};
+
+	auto compose = [](float4 a, float4 b) {
+		const float3 x = make_float3(a), y = make_float3(b);
+		return make_float4(a.w * y + b.w * x + cross(x, y), a.w * b.w - dot(x, y));
+	};
+
+	const float3 r = j.restDegrees * vgjoint::rad;
+	const auto rest = compose(rotation(vgjoint::direction(2), r.z),
+		compose(rotation(vgjoint::direction(1), r.y), rotation(vgjoint::direction(0), r.x)));
+
+	ParticlePose3D result;
+	result.pivot = p.center + rotate(p.orientation, j.joint + slide * axis);
+	result.orientation = normalize(compose(p.orientation, compose(rotation(axis, angle), rest)));
+	result.center = result.pivot + rotate(result.orientation, j.child);
+	return result;
+}
+
+ParticleShape3D KinematicParticle3D::collision(const ParticlePose3D& pose) const {
+	ParticleShape3D shape;
+	shape.orientation = pose.orientation;
+	shape.kind = kind;
+	if (kind == CollisionKind3D::Ellipsoid) shape.scale = scale;
+	if (kind == CollisionKind3D::Capsule) shape.scale = make_float3(scale.x, 1.f, scale.x);
+	return shape;
+}

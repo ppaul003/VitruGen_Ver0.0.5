@@ -8,6 +8,7 @@
 #include <vector_functions.h>
 
 #include "params_kernel.cuh"
+#include "particleActuator.cuh"
 
 // Phase 1: physical role is independent of the RGB display class
 enum class ParticleType3D : uint {
@@ -36,6 +37,24 @@ struct ParticleRotation3D {
 	float3 angularVelocity{};
 	float3 pendingTorque{};
 	float kineticEnergy = 0.f; // rotational part only
+};
+
+// Host-side rig component. Storage belongs to the assembly, independent of
+// the legacy CUDA active prefix and of any renderer or asset repository.
+struct KinematicParticle3D {
+	int parent = -1;
+	bool enabled = false;
+	ParticleMotion3D motion = ParticleMotion3D::Kinematic;
+	ParticleType3D role = ParticleType3D::Body;
+	float mass = 1.f;
+	float radius = .009765625f;
+	CollisionKind3D kind = CollisionKind3D::Sphere;
+	float3 scale{ 1,1,1 };
+	ParticleJoint3D offset;
+	ParticleActuator3D drive;
+
+	ParticlePose3D evaluate(const ParticlePose3D& parentPose, float position) const;
+	ParticleShape3D collision(const ParticlePose3D& pose) const;
 };
 
 struct ParticleProxy3D {
