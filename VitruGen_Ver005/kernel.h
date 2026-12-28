@@ -7,6 +7,13 @@
 
 struct cudaGraphicsResource;
 
+// All entries are indexed by original particle slot
+// Integration write omega snapshot once, pair threads read it while updating only their own L
+struct ParticleSpinBuffers {
+    float3* momentum;
+    float3* torque;
+    float3* omega;
+};
 // Device arrays use original particle slots. The host supplies the two policy
 // constants so the kernel does not need the editor's ParticleSystem header.
 struct ParticleCollisionFilter {
@@ -75,8 +82,9 @@ extern "C" {
     ///-----------------------------------------------------------------------------------------
     void setParameters(SimParams* hostParams);
 
-    void integrateSystem(float* pos, float* vel, float* acc, 
-        const ParticleShape3D* shapes, float deltaTime, unsigned int numParticles);
+    void integrateSystem(float* pos, float* vel, const float* acc,
+        ParticleShape3D* shapes, const float* mass, 
+        ParticleSpinBuffers spin, float deltaTime, unsigned int numParticles);
 
     void forcesKernel(float* pos, float* acc, int numParticles);
     void calcHash(unsigned int* gridParticleHash, unsigned int* gridParticleIndex, float* pos, int numParticles);
@@ -91,7 +99,7 @@ extern "C" {
         unsigned int* cellStart, unsigned int* cellEnd,
         unsigned int numParticles, unsigned int numCells,
         ParticleCollisionFilter filter, const float* inverseMass, 
-        const ParticleShape3D* shapes, float maxRadius, float deltaTime);
+        const ParticleShape3D* shapes, ParticleSpinBuffers spin, float maxRadius, float deltaTime);
 
     void sortParticles(unsigned int* dGridParticleHash, unsigned int* dGridParticleIndex, unsigned int numParticles);
     ///-----------------------------------------------------------------------------------------

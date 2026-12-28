@@ -113,18 +113,26 @@ extern "C" {
 		numBlocks = iDivUp(n, numThreads);
 	}
 
-	void integrateSystem(float* pos, float* vel, float* acc, 
-		const ParticleShape3D* shapes, float deltaTime, uint numParticles) {
+	void integrateSystem(float* pos, float* vel, const float* acc, 
+		ParticleShape3D* shapes, const float* mass, 
+		ParticleSpinBuffers spin, float deltaTime, uint numParticles) {
 
-		thrust::device_ptr<float4> d_pos4((float4*)pos);
-		thrust::device_ptr<float4> d_vel4((float4*)vel);
-		thrust::device_ptr<float4> d_acc4((float4*)acc);
-		thrust::device_ptr<const ParticleShape3D> d_shapes(shapes);
+		if (!numParticles || !std::isfinite(deltaTime) || deltaTime <= 0.f) return;
 
-		thrust::for_each(
-			thrust::make_zip_iterator(thrust::make_tuple(d_pos4, d_vel4, d_acc4, d_shapes)),
-			thrust::make_zip_iterator(thrust::make_tuple(d_pos4 + numParticles, d_vel4 + numParticles, d_acc4 + numParticles, d_shapes + numParticles)),
-			integrate_functor(deltaTime));
+		uint blocks, threads;
+		computeGridSize(numParticles, 128, blocks, threads);
+
+		integrateParticlesD << <blocks, threads >> > (
+			reinterpret_cast<float4*>(pos),
+			reinterpret_cast<float4*>(vel),
+			reinterpret_cast<const float4*>(acc),
+			shapes,
+			mass,
+			spin,
+			deltaTime,
+			numParticles
+		);
+		getLastCudaError("integrateParticlesD launch failed");
 	}
 
 	void forcesKernel(float* pos, float* acc, int numParticles) {
@@ -168,7 +176,7 @@ extern "C" {
 			(float4*)oldPos,
 			(float4*)oldVel,
 			numParticles
-			);
+		);
 
 #if USE_TEX
 		cudaUnbindTexture(oldPosTex);
@@ -179,7 +187,8 @@ extern "C" {
 	void collide(float* newVel, float* sortedPos, float* sortedVel, uint* gridParticleIndex,
 		uint* cellStart, uint* cellEnd, uint numParticles, uint numCells,
 		ParticleCollisionFilter filter, const float* inverseMass, 
-		const ParticleShape3D* shapes, float maxRadius, float deltaTime) {
+		const ParticleShape3D* shapes, ParticleSpinBuffers spin, 
+		float maxRadius, float deltaTime) {
 
 		if (numParticles == 0 || !std::isfinite(deltaTime) || deltaTime <= 0.0f)
 			return;
@@ -205,9 +214,10 @@ extern "C" {
 			filter,
 			inverseMass,
 			shapes,
+			spin,
 			maxRadius,
 			deltaTime
-			);
+		);
 		getLastCudaError("collideD launched failed");
 
 #if USE_TEX
@@ -251,7 +261,7 @@ extern "C" {
 			zs, theta, phi,
 			threshold, dist,
 			tintR, tintG, tintB, windowDepth, previewScale
-			);
+		);
 
 		getLastCudaError("renderKernel failed");
 	}
@@ -308,7 +318,7 @@ extern "C" {
 			d_vol, volSize,
 			id, param, offset,
 			basisX, basisY, basisZ
-			);
+		);
 
 		getLastCudaError("volumeKernel failed");
 	}
@@ -339,7 +349,8 @@ extern "C" {
 			divUpInt(volSize.z, VOLUME_KERNEL_BLOCK_Z));
 		mirroredVolumeKernel << <gridSize, blockSize >> > (
 			d_vol, volSize, id, param, offset,
-			basisX, basisY, basisZ, mirrorNormal);
+			basisX, basisY, basisZ, mirrorNormal
+		);
 		getLastCudaError("mirroredVolumeKernel failed");
 	}
 
@@ -402,7 +413,7 @@ extern "C" {
 			d_vol,
 			volSize,
 			clearValue
-			);
+		);
 
 		getLastCudaError("clearVolumeKernel failed");
 	}
@@ -433,7 +444,7 @@ extern "C" {
 			op, id, volSize,
 			offset, param,
 			basisX, basisY, basisZ
-			);
+		);
 
 		getLastCudaError("composeVolumePrimitiveKernel failed");
 	}
@@ -465,7 +476,7 @@ extern "C" {
 		composeVolumeFieldsKernel << <gridSize, blockSize >> > (
 			d_base, d_brush, d_out,
 			volSize, op
-			);
+		);
 
 		getLastCudaError("composeVolumeFidlsKernel failed");
 
@@ -512,7 +523,7 @@ extern "C" {
 			d_source, d_destination,
 			volSize, scale, offset,
 			basisX, basisY, basisZ
-			);
+		);
 
 		getLastCudaError(
 			"transformVolumeFieldKernel failed"
@@ -580,7 +591,7 @@ extern "C" {
 				d_insideSampleCount,
 				volSize,
 				isoValue
-				);
+			);
 
 			getLastCudaError(
 				"countVolumeInsideSamplesKernel failed"
@@ -696,7 +707,7 @@ extern "C" {
 			numVoxels,
 			voxelSize,
 			isoValue
-			);
+		);
 
 		getLastCudaError("classifyVoxel failed");
 	}
@@ -714,7 +725,7 @@ extern "C" {
 			voxelOccupied,
 			voxelOccupiedScan,
 			numVoxels
-			);
+		);
 
 		getLastCudaError("compactVoxels failed");
 	}
@@ -756,7 +767,7 @@ extern "C" {
 			isoValue,
 			activeVoxels,
 			maxVerts
-			);
+		);
 
 		getLastCudaError("generateTriangles failed");
 	}

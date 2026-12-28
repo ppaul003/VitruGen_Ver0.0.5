@@ -56,69 +56,79 @@ typedef struct {
 } Ray;
 
 __constant__ SimParams cSimParams;
-
 __constant__ MarchingCubesParams mcParams;
 
-struct integrate_functor {
+__device__ inline void resolveWall(
+	float& coord, float extent, float3 axis,
+	const ParticleShape3D& shape, float radius,
+	float invMass, float3 invI,
+	float3& velocity, float3& L) {
 
-	float deltaTime;
+	const float limit = fmaxf(0.f, cSimParams.boundary - extent);
+	if (fabsf(coord) <= limit) return;
+	const float sign = copysignf(1.f, coord);
+	coord = sign * limit;
+	const float3 n = sign * axis;
+	const float3 arm = vgcontact::wallArm(shape, radius, n);
+	const float3 k = cross(arm, n);
+	const float3 response = vgrotation::apply(shape.orientation, invI, k);
+	const float speed = dot(velocity, n) + dot(L, response);
+	if (!(speed > 0.f)) return;
+	const float restitution = fminf(1.f, fmaxf(0.f, -cSimParams.boundaryDamping));
+	const float j = -(1.f + restitution) * speed / (invMass + dot(k, response));
+	velocity += (j * invMass) * n;
+	L += j * k;
+}
 
-	__host__ __device__ integrate_functor(float delta_time) : deltaTime(delta_time) {}
+__global__ void integrateParticlesD(
+	float4* positions,
+	float4* velocities,
+	const float4* acc,
+	ParticleShape3D* shapes,
+	const float* mass,
+	ParticleSpinBuffers spin,
+	float dt, uint count) {
 
-	template <typename Tuple>
-	__device__ void operator()(Tuple t) {
+	const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= count) return;
+	
+	const float4 p = positions[i];
+	const float4 v = velocities[i];
+	float3 vel = make_float3(v);
+	vel += make_float3(acc[i]) * dt;
+	vel += cSimParams.gravity * dt;
+	vel *= cSimParams.globalDamping;
+	float3 pos = make_float3(p) + vel * dt;
 
-		volatile float4 posData = thrust::get<0>(t);
-		volatile float4 velData = thrust::get<1>(t);
-		volatile float4 accData = thrust::get<2>(t);
-
-		float3 pos = make_float3(posData.x, posData.y, posData.z);
-		float3 vel = make_float3(velData.x, velData.y, velData.z);
-		float3 acc = make_float3(accData.x, accData.y, accData.z);
-
-		vel += acc * deltaTime;
-		vel += cSimParams.gravity * deltaTime;
-		vel *= cSimParams.globalDamping;
-
-		// new position = old position + velocity * deltaTime
-		pos += vel * deltaTime;
-
-		// set this to zero to disable collisions with cube sides
-#if 1
-		if (pos.x > cSimParams.boundary - velData.w) {
-			pos.x = cSimParams.boundary - velData.w;
-			vel.x *= cSimParams.boundaryDamping;
+	ParticleShape3D shape = shapes[i];
+	float3 L = spin.momentum[i];
+	float3 invI = make_float3(0.f);
+	if (v.w > 0.f) {
+		const float3 I = vgrotation::inertia(shape, v.w, mass[i]);
+		if (vgrotation::valid(I)) {
+			invI = make_float3(1.f) / I;
+			L += dt * spin.torque[i];
+			shape.orientation = vgrotation::drift(shape.orientation, L, invI, dt);
+			shapes[i].orientation = shape.orientation;
 		}
-		if (pos.x < -cSimParams.boundary + velData.w) {
-			pos.x = -cSimParams.boundary + velData.w;
-			vel.x *= cSimParams.boundaryDamping;
-		}
-
-		if (pos.y > cSimParams.boundary - velData.w) {
-			pos.y = cSimParams.boundary - velData.w;
-			vel.y *= cSimParams.boundaryDamping;
-		}
-
-		if (pos.z > cSimParams.boundary - velData.w) {
-			pos.z = cSimParams.boundary - velData.w;
-			vel.z *= cSimParams.boundaryDamping;
-		}
-		if (pos.z < -cSimParams.boundary + velData.w) {
-			pos.z = -cSimParams.boundary + velData.w;
-			vel.z *= cSimParams.boundaryDamping;
-		}
-		if (pos.y < -cSimParams.boundary + velData.w) {
-			pos.y = -cSimParams.boundary + velData.w;
-			vel.y *= cSimParams.boundaryDamping;
-		}
-
-#endif
-
-		// store new position and velocity
-		thrust::get<0>(t) = make_float4(pos, posData.w);
-		thrust::get<1>(t) = make_float4(vel, velData.w);
 	}
-};
+	spin.torque[i] = make_float3(0.f);
+
+	// The bounding sphere encloses every oriented shape.
+	// Only compute exact support extents when that sphere reaches a wall.
+	if (v.w > 0.f && fmaxf(fabsf(pos.x), fmaxf(fabsf(pos.y), fabsf(pos.z))) >= cSimParams.boundary - v.w) {
+		const float3 extent = vgcontact::wallExtent(shape, v.w);
+		const float invMass = 1.f / mass[i];
+		resolveWall(pos.x, extent.x, make_float3(1, 0, 0), shape, v.w, invMass, invI, vel, L);
+		resolveWall(pos.y, extent.y, make_float3(0, 1, 0), shape, v.w, invMass, invI, vel, L);
+		resolveWall(pos.z, extent.z, make_float3(0, 0, 1), shape, v.w, invMass, invI, vel, L);
+	}
+	
+	spin.momentum[i] = L;
+	spin.omega[i] = vgrotation::apply(shape.orientation, invI, L);
+	positions[i] = make_float4(pos, p.w);
+	velocities[i] = make_float4(vel, v.w);
+}
 
 ///-----------------------------------------------------------------------------------------
 /// <PARTICLE SYSTEM HELPERS>
@@ -179,47 +189,59 @@ __device__ float3 tile_calculation(float4 myPosition, float3 acc, uint tile, uin
 
 	return acc;
 }
-__device__
-float3 collideSpheres(
+
+__device__ inline float3 collideSpheres(
 	float4 posA, float4 posB,
 	float4 velA, float4 velB,
-	float attraction, 
 	uint slotA, uint slotB, 
-	const ParticleShape3D* shapes) {
+	const ParticleShape3D* shapes,
+	const float3* omega, float3& torque) {
 
 	const float3 separation = make_float3(posB) - make_float3(posA);
 	const float distance = length(separation);
 	float overlap = velA.w + velB.w - distance;
 	if (!(overlap > 0.f) || !(velA.w > 0.f && velB.w > 0.f)) return make_float3(0.f);
 
-	float3 n;
-	if (shapes[slotA].kind == CollisionKind3D::Sphere &&
-		shapes[slotB].kind == CollisionKind3D::Sphere) {
+	float3 n, bias;
+	const bool spheres =
+		shapes[slotA].kind == CollisionKind3D::Sphere &&
+		shapes[slotB].kind == CollisionKind3D::Sphere;
+
+	if (spheres) {
 		n = distance > 0.f
 			? separation / distance
-			: make_float3(slotA < slotB? 1.f : -1.f, 0.f, 0.f);
+			: make_float3(slotA < slotB ? 1.f : -1.f, 0.f, 0.f);
+		bias = (.5f * (velA.w - velB.w)) * n;
 	}
 	else {
-		// Both threads solve in identical slot order, including degenerate cases
 		const bool flip = slotB < slotA;
 		if (!vgcontact::solve(shapes[flip ? slotB : slotA], flip ? velB.w : velA.w,
 			shapes[flip ? slotA : slotB], flip ? velA.w : velB.w,
-			flip ? (-1.f) * separation : separation, n, overlap)) return make_float3(0.f);
+			flip ? (-1.f) * separation : separation, n, overlap, bias)) return make_float3(0.f);
 		if (flip) n = -n;
 	}
-	const float3 relative = make_float3(velB) - make_float3(velA);
-	const float normalSpeed = dot(relative, n); // negative approach
-	const float3 tangent = relative - normalSpeed * n;
 
-	// clamp the compressive force so samping cannot pull a separating pair together
+	const float3 armA = bias + .5f * separation;
+	const float3 armB = bias - .5f * separation;
+	const float3 uA = make_float3(velA) + cross(omega[slotA], armA);
+	const float3 uB = make_float3(velB) + cross(omega[slotB], armB);
+	const float3 relative = uB - uA;
+	const float normalSpeed = dot(relative, n);
+	const float3 tangent = relative - normalSpeed * n;
 	const float stiffness = fmaxf(0.0f, cSimParams.spring);
 	const float damping = fmaxf(0.0f, cSimParams.damping);
-	const float shear = fmaxf(0.0f, cSimParams.shear);
 	const float compression = fmaxf(0.0f, stiffness * overlap - damping * normalSpeed);
-	float3 force = -compression * n;
-	if (compression > 0.0f) force += shear * tangent;
 
-	return force + attraction * separation;
+	const float3 shear = compression > 0.f
+		? fmaxf(0.f, cSimParams.shear) * tangent
+		: make_float3(0.f);
+	
+	const float3 force = shear - compression * n;
+
+	// A sphere's normal force passes through its center.
+	// The optional center-tocenter attraction also makes no contribution to spin
+	torque += cross(armA, spheres ? shear : force);
+	return force + cSimParams.attraction * separation;
 }
 
 // slotA is already known to be active, both indices are ORIGINAL slots
@@ -248,7 +270,9 @@ float3 collideCell(
 	uint* cellStart,
 	uint* cellEnd,
 	const ParticleCollisionFilter& filter,
-	const ParticleShape3D* shapes) {
+	const ParticleShape3D* shapes,
+	const float3* omega,
+	float3& torque) {
 
 	const uint gridHash = calcGridHash(gridPos);
 	const uint startIndex = FETCH(cellStart, gridHash);
@@ -267,8 +291,9 @@ float3 collideCell(
 		force += collideSpheres(
 			pos, pos2, 
 			vel, vel2, 
-			cSimParams.attraction,
-			slotA, slotB, shapes
+			slotA, slotB,
+			shapes, 
+			omega, torque
 		);
 	}
 	return force;
@@ -1311,6 +1336,7 @@ void collideD(
 	ParticleCollisionFilter filter,
 	const float* inverseMass,
 	const ParticleShape3D* shapes,
+	ParticleSpinBuffers spin,
 	float maxRadius,
 	float deltaTime) {
 
@@ -1327,6 +1353,7 @@ void collideD(
 	const float4 pos = FETCH(oldPos, index);
 	const int3 gridPos = calcGridPos(make_float3(pos));
 	float3 force = make_float3(0.0f);
+	float3 torque = make_float3(0.f);
 	// Visit each wrapped bucket at most once even on tiny grids
 	const float reach = vel.w + maxRadius;
 	const float3 cell = cSimParams.cellSize;
@@ -1340,13 +1367,15 @@ void collideD(
 				int3 neighbourPos = gridPos + make_int3(x, y, z);
 
 				force += collideCell(neighbourPos, slotA, pos, vel,
-					oldPos, oldVel, gridParticleIndex, cellStart, cellEnd, filter, shapes);
+					oldPos, oldVel, gridParticleIndex, cellStart, cellEnd, filter, shapes,
+					spin.omega, torque);
 			}
 		}
 	}
 
 	// Each thread updates only its own original slot from the sorted snapshot
 	// The same pair is visited from B, where its fore has the opposite sign
+	spin.momentum[slotA] += torque * deltaTime;
 	const float3 deltaV = force * (deltaTime * inverseMass[slotA]);
 	newVel[slotA] = make_float4(make_float3(vel) + deltaV, vel.w);
 }

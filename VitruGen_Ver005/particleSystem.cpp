@@ -1,5 +1,6 @@
 #include "particleSystem.h"
 #include "kernel.h"
+#include "particleRotation.cuh"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +26,16 @@
 using namespace std;
 
 namespace {
+	bool finiteVector(float3 v) {
+		return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+	}
+
+	template<typename T>
+	T readDeviceSlot(const T* device, uint slot) {
+		T value{};
+		checkCudaErrors(cudaMemcpy(&value, device + slot, sizeof(T), cudaMemcpyDeviceToHost));
+		return value;
+	}
 	// Offsets and counts are scalr slots, unlike the float4 setArray path
 	template<typename T>
 	void uploadSlots(T* device, const T* host, uint start, uint count) {
@@ -218,6 +229,9 @@ void ParticleSystem::_initialize(uint numParticles) {
 	
 	allocateArray((void**)&m_dVel, memSize);
 	allocateArray((void**)&m_dAcc, memSize);
+	// Inactive slots start without a radius until reset or an explicit upload.
+	checkCudaErrors(cudaMemset(m_dVel, 0, memSize));
+	checkCudaErrors(cudaMemset(m_dAcc, 0, memSize));
 
 	//allocateArray((void**)&m_dMass, mSize);
 	//allocateArray((void**)&m_dInvMass, mSize);
@@ -225,6 +239,10 @@ void ParticleSystem::_initialize(uint numParticles) {
 	//allocateArray((void**)&m_dParticleType, uSize);
 	//allocateArray((void**)&m_dParticleActive, uSize);
 	checkCudaErrors(cudaMalloc(&m_dShapes, sizeof(ParticleShape3D) * m_numParticles));
+	const size_t spinBytes = sizeof(float3) * m_numParticles;
+	checkCudaErrors(cudaMalloc(&m_dAngularMomentum, spinBytes));
+	checkCudaErrors(cudaMalloc(&m_dTorque, spinBytes));
+	checkCudaErrors(cudaMalloc(&m_dOmegaSnapshot, spinBytes));
 	checkCudaErrors(cudaMalloc(&m_dMass, mSize));
 	checkCudaErrors(cudaMalloc(&m_dInvMass, mSize));
 	checkCudaErrors(cudaMalloc(&m_dEntityID, uSize));
@@ -287,6 +305,9 @@ void ParticleSystem::_finalize() {
 	freeArray(m_dAcc);
 	freeArray(m_dMass);
 	freeArray(m_dShapes);
+	freeArray(m_dAngularMomentum);
+	freeArray(m_dTorque);
+	freeArray(m_dOmegaSnapshot);
 	freeArray(m_dInvMass);
 	freeArray(m_dEntityID);
 	freeArray(m_dParticleType);
@@ -305,7 +326,6 @@ void ParticleSystem::_finalize() {
 	glDeleteBuffers(1, (const GLuint*)&m_colorVBO);
 	glDeleteBuffers(1, (const GLuint*)&m_posVbo);
 	glDeleteBuffers(1, (const GLuint*)&m_radVbo);
-
 }
 
 void ParticleSystem::setSimulationDomain(float boxSize) {
@@ -351,12 +371,18 @@ void ParticleSystem::resetParticleProperties(uint start, uint count) {
 			: 0u;
 	}
 	uploadSlots(m_dShapes, m_hShapes, start, count);
+	if (count) {
+		const size_t bytes = sizeof(float3) * count;
+		checkCudaErrors(cudaMemset(m_dAngularMomentum + start, 0, bytes));
+		checkCudaErrors(cudaMemset(m_dTorque + start, 0, bytes));
+		checkCudaErrors(cudaMemset(m_dOmegaSnapshot + start, 0, bytes));
+	}
 	uploadParticleProperties(start, count);
 }
 
 bool ParticleSystem::getParticleShape(uint index, ParticleShape3D& out) const {
 	if (!m_bInitialized || index >= m_numParticles) return false;
-	out = m_hShapes[index];
+	out = readDeviceSlot(m_dShapes, index);
 	return true;
 }
 
@@ -398,6 +424,62 @@ bool ParticleSystem::setParticleShape(uint index, const ParticleShape3D& shape) 
 	);
 
 	uploadSlots(m_dShapes, m_hShapes, index, 1);
+	return true;
+}
+
+bool ParticleSystem::readRotation(
+	uint index, const ParticleShape3D& shape, 
+	float radius, ParticleRotation3D& out) const {
+
+	if (!(radius > 0.f) || !isfinite(radius)) return false;
+	const float3 I = vgrotation::inertia(shape, radius, m_hMass[index]);
+	if (!vgrotation::valid(I)) return false;
+
+	ParticleRotation3D state{};
+	state.particleInertia = I;
+	state.angularMomentum = readDeviceSlot(m_dAngularMomentum, index);
+	state.pendingTorque = readDeviceSlot(m_dTorque, index);
+
+	// Collision has already kicked L. The pre-contact snapshot is deliberately older.
+	state.angularVelocity = 
+		vgrotation::apply(
+			shape.orientation, 
+			make_float3(1.f) / I, 
+			state.angularMomentum
+		);
+
+	state.kineticEnergy = .5f * dot(state.angularMomentum, state.angularVelocity);
+	out = state;
+	return true;
+}
+
+bool ParticleSystem::getParticleRotation(uint index, ParticleRotation3D& out) const {
+	ParticleShape3D shape;
+	if (!getParticleShape(index, shape)) return false;
+	return readRotation(index, shape, readDeviceSlot(m_dVel, 4u * index + 3u), out);
+}
+
+bool ParticleSystem::setParticleAngularVelocity(uint index, float3 worldRadPerSecond) {
+	ParticleShape3D shape;
+	if (!finiteVector(worldRadPerSecond) || !getParticleShape(index, shape)) return false;
+	const float r = readDeviceSlot(m_dVel, 4u * index + 3u);
+	if (!(r > 0.f) || !isfinite(r)) return false;
+	const float3 I = vgrotation::inertia(shape, r, m_hMass[index]);
+	if (!vgrotation::valid(I)) return false;
+	const float3 L = vgrotation::apply(shape.orientation, I, worldRadPerSecond);
+	if (!finiteVector(L)) return false;
+	checkCudaErrors(cudaMemcpy(m_dAngularMomentum + index, &L, sizeof(L), cudaMemcpyHostToDevice));
+	return true;
+}
+
+bool ParticleSystem::addParticleTorque(uint index, float3 worldTorque) {
+	if (!m_bInitialized || index >= m_activeParticleCount || !finiteVector(worldTorque))
+		return false;
+	const float r = readDeviceSlot(m_dVel, 4u * index + 3u);
+	if (!(r > 0.f) || !isfinite(r)) return false;
+	const float3 sum = readDeviceSlot(m_dTorque, index) + worldTorque;
+	if (!finiteVector(sum)) return false;
+	checkCudaErrors(cudaMemcpy(m_dTorque + index, &sum, sizeof(sum), cudaMemcpyHostToDevice));
 	return true;
 }
 
@@ -457,13 +539,19 @@ void ParticleSystem::update(float deltaTime) {
 		return;
 
 	float* dPos = (float*)mapGLBufferObject(&m_cuda_posvbo_resource);
-
 	setParameters(&m_params);
+
+	const ParticleSpinBuffers spin{
+		m_dAngularMomentum, m_dTorque, m_dOmegaSnapshot
+	};
+
 	integrateSystem(
 		dPos,
 		m_dVel,
 		m_dAcc,
 		m_dShapes,
+		m_dMass,
+		spin,
 		deltaTime,
 		m_activeParticleCount
 	);
@@ -516,6 +604,7 @@ void ParticleSystem::update(float deltaTime) {
 			filter,
 			m_dInvMass,
 			m_dShapes,
+			spin,
 			m_maxUploadedRadius,
 			deltaTime
 		);
@@ -1125,6 +1214,7 @@ ParticleProxy3D ParticleSystem::getSingleParticleProxy(uint index) {
 	p.objectId = 0;
 	getParticleProperties(index, p.physics);
 	getParticleShape(index, p.shape);
+	readRotation(index, p.shape, p.velocity.w, p.rotation);
 
 	return p;
 }

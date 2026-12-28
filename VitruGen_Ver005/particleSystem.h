@@ -28,6 +28,16 @@ struct ParticleProperties3D {
 	bool active = false;
 };
 
+// Live rotational state, vectors use world coordiantes except for the 
+// principal moments, which are along the shape's local X, Y and Z axes
+struct ParticleRotation3D {
+	float3 particleInertia{};
+	float3 angularMomentum{};
+	float3 angularVelocity{};
+	float3 pendingTorque{};
+	float kineticEnergy = 0.f; // rotational part only
+};
+
 struct ParticleProxy3D {
 	float4 position;
 	float4 velocity;
@@ -37,6 +47,7 @@ struct ParticleProxy3D {
 	uint objectId = 0;
 	ParticleProperties3D physics;
 	ParticleShape3D shape;
+	ParticleRotation3D rotation;
 
 	ParticleProxy3D() : 
 		position(make_float4(0.0f, 0.0f, 0.0f, 1.0f)),
@@ -86,6 +97,10 @@ public:
 	// authored properties. reset() and addSphere() restore slot defaults.
 	bool getParticleShape(uint index, ParticleShape3D& out) const;
 	bool setParticleShape(uint index, const ParticleShape3D& shape);
+	bool getParticleRotation(uint index, ParticleRotation3D& out) const;
+	bool setParticleAngularVelocity(uint index, float3 worldRadPerSecond);
+	// Accumulate for one valid update. Repeat for a sustained torque
+	bool addParticleTorque(uint index, float3 worldTorque);
 	bool getParticleProperties(uint index, ParticleProperties3D& out) const;
 	bool setParticleProperties(uint index, float mass, uint entityID, ParticleType3D type);
 	unsigned int getCurrentReadBuffer() const { return m_posVbo; }
@@ -161,6 +176,8 @@ protected:
 	void _finalize();
 	void resetParticleProperties(uint start, uint count);
 	void uploadParticleProperties(uint start, uint count);
+	bool readRotation(uint index, const ParticleShape3D& shape,
+		float radius, ParticleRotation3D& out) const;
 	void initGrid(uint* size, float spacing, float jitter, uint numParticles);
 	
 protected:
@@ -211,6 +228,9 @@ protected:
 	// velocity.w (radius) unchanged for existing kernels.
 	float* m_dMass = nullptr;
 	ParticleShape3D* m_dShapes = nullptr;
+	float3* m_dAngularMomentum = nullptr;
+	float3* m_dTorque = nullptr;
+	float3* m_dOmegaSnapshot = nullptr;
 	float* m_dInvMass = nullptr;
 	uint* m_dEntityID = nullptr;
 	uint* m_dParticleType = nullptr;
