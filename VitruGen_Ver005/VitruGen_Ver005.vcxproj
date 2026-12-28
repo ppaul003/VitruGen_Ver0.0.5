@@ -150,6 +150,7 @@
     <ClInclude Include="params_kernel.cuh" />
     <ClInclude Include="particleActuator.cuh" />
     <ClInclude Include="particleContact.cuh" />
+    <ClInclude Include="particleDiagnostics.h" />
     <ClInclude Include="particleJoint.cuh" />
     <ClInclude Include="particleRotation.cuh" />
     <ClInclude Include="ParticleSimWorkspace.h" />

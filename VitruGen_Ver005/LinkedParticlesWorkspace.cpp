@@ -3,6 +3,7 @@
 #include "Camera.h"
 #include "StaticParticleAssetIO.h"
 #include "particleRotation.cuh"
+#include "particleDiagnostics.h"
 #include <glm/gtc/quaternion.hpp>
 #include <stdexcept>
 #include "Grid3DSelection.h"
@@ -31,10 +32,26 @@ namespace {
         OpenPreview, 
         OpenPhysics, 
         SaveRig, 
-        ResetRig, 
-        BackPanel, 
-        Commit 
+        ResetRig,
+        BackPanel,
+        Commit,
+        OpenDiagnostics,
+        ClearPeak
     };
+
+    constexpr double lengthScales[] = { 1, 10, 100, 1000 };
+    constexpr double gravityLevels[] = { 9.80665, 1.62, 0 };
+    constexpr const char* gravityLabels[] = { "EARTH", "MOON", "ZERO G" };
+
+    string reading(double x) {
+        char text[32];
+        snprintf(text, sizeof(text), "%.4g", x);
+        return text;
+    }
+
+    string xyz(const glm::dvec3& v) {
+        return reading(v.x) + " / " + reading(v.y) + " / " + reading(v.z);
+    }
 
     string distanceLabel(float value) {
         char text[32];
@@ -188,9 +205,13 @@ void LinkedParticlesWorkspace::shutdown() {
     for (auto& node : nodes) node.bundle.reset();
 }
 
-void LinkedParticlesWorkspace::update(const WorkspaceFrameContext & frame, WorkspaceServices&) {
-    if (active() && (page == Page::Preview || page == Page::SubLink))
-        vitru::LinkedParticleAsset::advance(states, frame.deltaTime);
+void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, WorkspaceServices&) {
+    if (!active() || (page != Page::Preview && page != Page::SubLink && page != Page::Diagnostics)) return;
+    vitru::LinkedParticleAsset::advance(states, frame.deltaTime);
+    if (page == Page::Diagnostics) {
+        const auto sample = sampleDiagnostics();
+        if (sample.valid) peakKinetic = (std::max)(peakKinetic, sample.kinetic());
+    }
 }
 
 void LinkedParticlesWorkspace::refreshSlot() {
@@ -337,11 +358,13 @@ int LinkedParticlesWorkspace::rowCount() const {
     case Page::Mesh: return 5;
     case Page::Configure: return 10;
     case Page::Physics: return 6;
-    case Page::Preview: return 8;
+    case Page::Preview: return 9;
+    case Page::Diagnostics: return 7;
     case Page::SubLink: return 7;
     default: return SkeletonRowCount;
     }
 }
+
 bool LinkedParticlesWorkspace::available(int i) const {
     if (arbiter->isDomainSelection()) return i != 2 || skeleton == 0;
     if (arbiter->isWorkspaceConfiguration()) return true;
@@ -358,6 +381,10 @@ bool LinkedParticlesWorkspace::available(int i) const {
     else if (page == Page::Physics) {
         if (i >= 2 && i <= 4) return node.kind == CollisionKind3D::Ellipsoid ||
             (i == 2 && node.kind == CollisionKind3D::Capsule);
+    }
+    else if (page == Page::Diagnostics) {
+        if (i == 1) return node.offset.kind != JointKind3D::Fixed;
+        if (i == 4) return nodes[Base].enabled;
     }
     else if (page == Page::Preview) {
         if (i == 1) return node.offset.kind != JointKind3D::Fixed;
@@ -391,6 +418,7 @@ void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
         if (page == Page::Configure) { page = Page::Mesh; row = 3; }
         else if (page == Page::Mesh) { page = Page::Joint; row = 3; }
         else if (page == Page::SubLink) { page = Page::Preview; row = 2; }
+        else if (page == Page::Diagnostics) { page = Page::Preview; row = 8; }
         else {
             row = page == Page::Physics ? PhysicsRow : page == Page::Preview ? PreviewRow : ChildNodeRow;
             page = Page::Skeleton;
@@ -405,6 +433,7 @@ void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
     }
     camera(s);
 }
+
 void LinkedParticlesWorkspace::adjustJoint(int d) {
     if (row == 0) {
         draft.kind = JointKind3D((int(draft.kind) + d + 3) % 3);
@@ -443,8 +472,10 @@ void LinkedParticlesWorkspace::adjustPreview(int d) {
     if (row == 0) {
         int i = selected;
         do { i = (i + d + NodeCount) % NodeCount; } while (!nodes[i].enabled);
+        const auto previous = page;
         select(i);
-        preview();
+        if (previous == Page::Preview) preview();
+        else page = previous;
     }
 
     else if (row == 1) {
@@ -454,6 +485,31 @@ void LinkedParticlesWorkspace::adjustPreview(int d) {
     }
 
     else if (row == 4) { slot = (slot - 1 + d + 99) % 99 + 1; refreshSlot(); }
+}
+
+vitru::EntitySample LinkedParticlesWorkspace::sampleDiagnostics() const {
+    return vitru::measureEntity(*this, states,
+        { lengthScales[lengthPreset], gravityLevels[gravityPreset], includeBase });
+}
+
+void LinkedParticlesWorkspace::openDiagnostics() {
+    page = Page::Diagnostics;
+    panel = true;
+    row = 0;
+    peakKinetic = 0;
+}
+
+void LinkedParticlesWorkspace::adjustDiagnostics(int d) {
+    if (row <= 1) adjustPreview(d);
+    else if (row == 2) {
+        lengthPreset = (lengthPreset + d + 4) % 4;
+        peakKinetic = 0;
+    }
+    else if (row == 3) gravityPreset = (gravityPreset + d + 3) % 3;
+    else if (row == 4) {
+        includeBase = !includeBase;
+        peakKinetic = 0;
+    }
 }
 
 void LinkedParticlesWorkspace::adjustSub(int d) {
@@ -515,6 +571,7 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
     else if (page == Page::Configure) adjustJoint(d);
     else if (page == Page::Physics) adjustPhysics(d);
     else if (page == Page::Preview) adjustPreview(d);
+    else if (page == Page::Diagnostics) adjustDiagnostics(d);
     else if (page == Page::SubLink) adjustSub(d);
     else if (row < 3) {
         auto& v = page == Page::Joint ? draft.joint : draft.child;
@@ -588,6 +645,12 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             row = 3;
             refreshSlot();
         }
+        else if (row == 8) openDiagnostics();
+    }
+    else if (page == Page::Diagnostics) {
+        if (row == 1) states[selected] = {};
+        else if (row == 5) peakKinetic = 0;
+        else if (row == 6) back(s);
     }
     else if (page == Page::SubLink) {
         auto& v = *visuals[selected];
@@ -604,7 +667,8 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
     return (e.action == Action::Increase || e.action == Action::Decrease) &&
         ((arbiter->isWorkspaceConfiguration() && row < 2) ||
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
-                page == Page::Configure ? row >= 2 && row <= 7 : page == Page::Preview ? row == 1 :
+                page == Page::Configure ? row >= 2 && row <= 7 :
+                (page == Page::Preview || page == Page::Diagnostics) ? row == 1 :
                 page == Page::Physics ? row != 1 && row < 5 : page == Page::SubLink ? row >= 1 && row <= 4 : row < 3)));
 }
 
@@ -834,7 +898,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         marker(pivots[i], { 1,.85f,.12f }, 7);
     }
 
-    if ((page == Page::Preview || page == Page::SubLink) && visuals[selected]) {
+    if ((page == Page::Preview || page == Page::SubLink || page == Page::Diagnostics) && visuals[selected]) {
         const auto& model = *visuals[selected];
         const float ratio = nodes[selected].radius / model.sourceRadius;
 
@@ -895,8 +959,21 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             const double ey = model[1] * p.x + model[5] * p.y + model[9] * p.z + model[13];
             const double ez = model[2] * p.x + model[6] * p.y + model[10] * p.z + model[14];
             const double distanceToEye = sqrt(ex * ex + ey * ey + ez * ez);
-            t.radius = std::max(12.0, .5 * h * nodes[i].radius / (std::max(distanceToEye, .002) * tan(fov * .00872664626f)));
+           t.radius = std::max(12.0, .5 * h * nodes[i].radius / (std::max(distanceToEye, .002) * tan(fov * .00872664626f)));
             targets[i] = t;
+        }
+    }
+    if (!setup && page == Page::Diagnostics) {
+        const double scale = lengthScales[lengthPreset];
+        const auto sample = sampleDiagnostics();
+        if (sample.valid) {
+            const vec3 com = origin + vec3(sample.center / scale);
+            glColor3f(.1f, .92f, 1.f);
+            line(origin, com);
+            marker(com, { .02f,.07f,.12f }, 20);
+            marker(com, { .1f,.95f,1.f }, 16);
+            marker(com, { .02f,.07f,.12f }, 10);
+            marker(com, { 1,1,1 }, 4);
         }
     }
     // Highlight the joint on top of the particle even at the default zero offset.
@@ -1042,7 +1119,51 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             section("Return");
             add("SKELETON");
             add("CONFIGURATION / LOAD");
+            section("Measurements");
+            add("ENTITY COM AND ENERGY");
             p.footerLine2 = "Current / target    E: Reset joint    VLPA saves rest pose";
+        }
+        else if (page == Page::Diagnostics) {
+            const auto& n = nodes[selected];
+            const auto kind = n.offset.kind;
+            const auto& joint = states[selected];
+            const double scale = lengthScales[lengthPreset];
+            const auto sample = sampleDiagnostics();
+            p.panelContextLine = "MS_TEST - CENTER OF MASS AND ENERGY";
+            list.heading = "Kinematic preview";
+            add("PARTICLE", n.name);
+            add(jointNames[int(kind)], kind == JointKind3D::Fixed ? "LOCKED" :
+                unitLabel(joint.position, kind) + " / " + unitLabel(joint.target, kind));
+            add("METERS PER UNIT", reading(scale));
+            add("GRAVITY FOR PE", gravityLabels[gravityPreset]);
+            add("BASE MASS", !nodes[Base].enabled ? "NO BASE" : includeBase ? "INCLUDED" : "EXCLUDED");
+            add("CLEAR PEAK KE");
+            add("BACK TO PREVIEW");
+            auto info = [&](string label, string value) {
+                list.rows.push_back({ label, value, false, false });
+            };
+            if (sample.valid) {
+                section("Entity   /   " + to_string(sample.count) + " particles   /   " + reading(sample.mass) + " kg");
+                info("COM from master (m)", xyz(sample.center));
+                info("COM velocity (m/s)", xyz(sample.velocity));
+                info("P (kg m/s)", xyz(sample.momentum));
+                info("L at COM (kg m^2/s)", xyz(sample.angularMomentum));
+                section("Energy in joules   /   PE zero at master height");
+                info("Translation / spin", reading(sample.translation) + " / " + reading(sample.rotation));
+                info("KE / peak KE", reading(sample.kinetic()) + " / " + reading(peakKinetic));
+                info("PE / mechanical", reading(sample.potential) + " / " + reading(sample.mechanical()));
+                const auto& link = sample.links[selected];
+                info("Selected KE", link.included ? reading(link.translation + link.rotation) : "EXCLUDED");
+                hud.objectLine = "MASS " + reading(sample.mass) + " kg    KE " + reading(sample.kinetic()) +
+                    " J    PEAK " + reading(peakKinetic) + " J";
+            }
+            else {
+                section("Invalid rig or sample");
+                hud.objectLine = "MEASUREMENTS UNAVAILABLE";
+            }
+            p.footerLine1 = "W/S: Select    A/D: Adjust or jog    E: Reset joint on row 2    Q: Preview";
+            p.footerLine2 = "Cyan: physical COM    XYZ in world axes    Scale and gravity affect readings only";
+            hud.helpLine = panel ? p.footerLine1 : "TAB: Show panel    RMB: Menu    Q: Preview";
         }
         else if (page == Page::SubLink) {
             p.panelContextLine = "MS_TEST - SUB-LINK PREVIEW";
@@ -1106,8 +1227,11 @@ WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
         else {
             if (page == Page::Preview) {
                 items.push_back({ "Reset all joints and sub-links",ResetRig,true });
+                items.push_back({ "Entity COM and energy",OpenDiagnostics,true });
                 items.push_back({ "Save rest pose in selected slot",SaveRig,!occupied });
             }
+            if (page == Page::Diagnostics)
+                items.push_back({ "Clear peak kinetic energy",ClearPeak,true });
             items.push_back({ "Previous panel",BackPanel,true });
         }
         return menu;
@@ -1116,7 +1240,7 @@ WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
     items.push_back({ "MS_TEST - Select particle",0,false });
 
     for (int i = 0; i < NodeCount; i++)
-        if (nodes[i].enabled) items.push_back({string(i == selected ? "* " : "  ") + nodes[i].name, PickNode + i, true});
+        if (nodes[i].enabled) items.push_back({ string(i == selected ? "* " : "  ") + nodes[i].name, PickNode + i, true });
 
     items.push_back({ "Load / replace static particle",Load,true });
     items.push_back({ "Clear mesh",Clear,visuals[selected] != nullptr });
@@ -1137,10 +1261,18 @@ bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices 
     }
 
     if (page != Page::Skeleton) {
-        if (command == BackPanel) { 
-            back(s); return true; 
+        if (command == BackPanel) {
+            back(s); return true;
         }
-        if (page == Page::Preview && command == ResetRig) { 
+        if (page == Page::Preview && command == OpenDiagnostics) {
+            openDiagnostics();
+            return true;
+        }
+        if (page == Page::Diagnostics && command == ClearPeak) {
+            peakKinetic = 0;
+            return true;
+        }
+        if (page == Page::Preview && command == ResetRig) {
             resetPose(); 
             return true; 
         }

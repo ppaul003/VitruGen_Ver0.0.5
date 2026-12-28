@@ -8,7 +8,7 @@
 #include <array>
 #include <memory>
 
-namespace vitru { struct StaticParticleAsset; }
+namespace vitru { struct StaticParticleAsset; struct EntitySample; }
 
 class LinkedParticlesWorkspace final : public IWorkspace, private vitru::LinkedParticleAsset {
 public:
@@ -31,7 +31,7 @@ public:
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -45,6 +45,12 @@ private:
     struct Visual;
     std::array<std::unique_ptr<Visual>, NodeCount> visuals;
     States states{};
+    int lengthPreset = 0, gravityPreset = 0;
+    bool includeBase = true;
+    double peakKinetic = 0;
+    vitru::EntitySample sampleDiagnostics() const;
+    void openDiagnostics();
+    void adjustDiagnostics(int direction);
     ParticleActuator3D draftDrive{};
     int slot = 1, axis = 0, subIndex = 0;
     std::string status;
