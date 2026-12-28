@@ -24,6 +24,7 @@ namespace vitru {
         LinkedNode(const char* label, int parentIndex, ParticleType3D type = ParticleType3D::Body);
         const char* name;
         bool radiusConfigured = false;
+        int passiveKJ = 50; // passive protection threshold per particle
         LinkedDisplay displayMode = LinkedDisplay::Render;
         bool renderCage = true;
         std::shared_ptr<const VspaSnapshot> bundle;

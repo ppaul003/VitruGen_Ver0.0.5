@@ -4,6 +4,7 @@
 #include "TheArbiter.h"
 #include "IWorkspace.h"
 #include "LinkedParticleAsset.h"
+#include "componentDamage.h"
 #include <glm/glm.hpp>
 #include <array>
 #include <memory>
@@ -27,11 +28,15 @@ public:
     WorkspaceMenuPresentation buildMenu() const override;
     bool handleMenuCommand(int, WorkspaceServices&) override;
     bool takeNodeLoad();
+    // Resolved contacts, in order, on the workspace thread during preview.
+    std::uint64_t nextImpactId() const { return damage.nextImpact(); }
+    bool submitImpact(int node, double energyKJ, std::uint64_t id);
+    const vitru::SimulationEvents& simulationEvents() const { return damage.events(); }
     bool assignNodeAsset(const vitru::StaticParticleAsset&, WorkspaceServices&);
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -45,6 +50,17 @@ private:
     struct Visual;
     std::array<std::unique_ptr<Visual>, NodeCount> visuals;
     States states{};
+    vitru::ComponentDamage damage;
+    int testKJ = 250, pathMode = 0, historyOffset = 0;
+    float3 traceStart{}, traceHit{};
+    double flashSeconds = 0;
+    void openDamage();
+    void adjustDamage(int direction);
+    void testImpact();
+    void restoreDamage();
+    bool canHit() const;
+    bool usable(int id) const;
+    void damagePanel(WorkspacePresentation& p) const;
     int lengthPreset = 0, gravityPreset = 0;
     bool includeBase = true;
     double peakKinetic = 0;

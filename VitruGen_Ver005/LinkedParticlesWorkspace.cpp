@@ -4,6 +4,7 @@
 #include "StaticParticleAssetIO.h"
 #include "particleRotation.cuh"
 #include "particleDiagnostics.h"
+#include "linkedImpact.h"
 #include <glm/gtc/quaternion.hpp>
 #include <stdexcept>
 #include "Grid3DSelection.h"
@@ -36,7 +37,10 @@ namespace {
         BackPanel,
         Commit,
         OpenDiagnostics,
-        ClearPeak
+        ClearPeak,
+        OpenDamage,
+        TestHit,
+        RestoreDamage
     };
 
     constexpr double lengthScales[] = { 1, 10, 100, 1000 };
@@ -51,6 +55,32 @@ namespace {
 
     string xyz(const glm::dvec3& v) {
         return reading(v.x) + " / " + reading(v.y) + " / " + reading(v.z);
+    }
+
+    const char* componentLabel(vitru::Component group) {
+        constexpr const char* labels[] = {"BODY","HEAD","LEFT ARM","RIGHT ARM","LEFT LEG","RIGHT LEG","PLATFORM"};
+        return labels[int(group)];
+    }
+
+    const char* groupLabel(int node) {
+        return componentLabel(vitru::damageGroup(node));
+    }
+
+    constexpr const char* paths[] = {"DIRECT", "+X", "-X", "+Y", "-Y", "+Z", "-Z"};
+
+    string eventText(const vitru::SimulationEvent& e, const vitru::LinkedParticleAsset& rig) {
+        constexpr const char* names[] = {
+            "IMPACT","DEFLECTED","ABSORBED","OVERLOAD","DEPLETED","RECOVERED",
+            "DAMAGE","DESTROYED","DETACHED","IMMOBILIZED","UNIT LOST","REPAIRED","RESET","MISS"
+        };
+        string line = "#" + to_string(e.sequence) + "  " + names[int(e.kind)];
+        using K = vitru::EventKind;
+        if (e.kind == K::Detached || e.kind == K::Destroyed || e.kind == K::Repaired)
+            line += string("  ") + componentLabel(e.group);
+        else if (e.node >= 0 && e.node < rig.NodeCount)
+            line += string("  ") + rig.nodes[e.node].name;
+        if (e.energyKJ > 0) line += "  " + reading(e.energyKJ) + " kJ";
+        return line;
     }
 
     string distanceLabel(float value) {
@@ -196,6 +226,8 @@ void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
     armed = picked = panel = loadRequested = false;
     page = Page::Skeleton;
     resetPose();
+    damage = {};
+    flashSeconds = 0;
     confirmLoad = false;
     targets = {};
 }
@@ -206,8 +238,11 @@ void LinkedParticlesWorkspace::shutdown() {
 }
 
 void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, WorkspaceServices&) {
-    if (!active() || (page != Page::Preview && page != Page::SubLink && page != Page::Diagnostics)) return;
-    vitru::LinkedParticleAsset::advance(states, frame.deltaTime);
+    if (!active() || (page != Page::Preview && page != Page::SubLink &&
+        page != Page::Diagnostics && page != Page::Damage)) return;
+    damage.advance(frame.deltaTime);
+    if (flashSeconds > 0 && frame.deltaTime > 0) flashSeconds -= frame.deltaTime;
+    if (!damage.destroyed()) vitru::LinkedParticleAsset::advance(states, frame.deltaTime);
     if (page == Page::Diagnostics) {
         const auto sample = sampleDiagnostics();
         if (sample.valid) peakKinetic = (std::max)(peakKinetic, sample.kinetic());
@@ -250,6 +285,8 @@ void LinkedParticlesWorkspace::loadAssembly(WorkspaceServices & s) {
 
         static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(staged);
         visuals.swap(replacement);
+        damage = {};
+        flashSeconds = 0;
         resetPose();
         targets = {};
         loadRequested = false;
@@ -357,8 +394,9 @@ int LinkedParticlesWorkspace::rowCount() const {
     case Page::Joint: return 4;
     case Page::Mesh: return 5;
     case Page::Configure: return 10;
-    case Page::Physics: return 6;
-    case Page::Preview: return 9;
+    case Page::Physics: return 7;
+    case Page::Preview: return 10;
+    case Page::Damage: return 9;
     case Page::Diagnostics: return 7;
     case Page::SubLink: return 7;
     default: return SkeletonRowCount;
@@ -379,16 +417,24 @@ bool LinkedParticlesWorkspace::available(int i) const {
         if (i >= 1 && i <= 4) return draft.kind != JointKind3D::Fixed;
     }
     else if (page == Page::Physics) {
+        if (i == 5) return selected != Base;
         if (i >= 2 && i <= 4) return node.kind == CollisionKind3D::Ellipsoid ||
             (i == 2 && node.kind == CollisionKind3D::Capsule);
     }
+    else if (page == Page::Damage) {
+        if (i == 3) return canHit();
+        if (i == 4) return !damage.destroyed();
+        if (i == 5) return !damage.destroyed() && selected != Base &&
+            damage.integrity(vitru::damageGroup(selected)) < 100;
+        if (i == 7) return damage.events().size() > 0;
+    }
     else if (page == Page::Diagnostics) {
-        if (i == 1) return node.offset.kind != JointKind3D::Fixed;
+        if (i == 1) return usable(selected) && node.offset.kind != JointKind3D::Fixed;
         if (i == 4) return nodes[Base].enabled;
     }
     else if (page == Page::Preview) {
-        if (i == 1) return node.offset.kind != JointKind3D::Fixed;
-        if (i == 2) return visuals[selected] && !visuals[selected]->definitions.empty();
+        if (i == 1) return usable(selected) && node.offset.kind != JointKind3D::Fixed;
+        if (i == 2) return usable(selected) && visuals[selected] && !visuals[selected]->definitions.empty();
         if (i == 5) return !occupied;
     }
     else if (page == Page::SubLink) {
@@ -419,10 +465,13 @@ void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
         else if (page == Page::Mesh) { page = Page::Joint; row = 3; }
         else if (page == Page::SubLink) { page = Page::Preview; row = 2; }
         else if (page == Page::Diagnostics) { page = Page::Preview; row = 8; }
+        else if (page == Page::Damage) { page = Page::Preview; row = 9; flashSeconds = 0; }
         else {
             row = page == Page::Physics ? PhysicsRow : page == Page::Preview ? PreviewRow : ChildNodeRow;
             page = Page::Skeleton;
             resetPose();
+            damage = {};
+            flashSeconds = 0;
         }
     }
     else if (panel) panel = false;
@@ -466,6 +515,7 @@ void LinkedParticlesWorkspace::adjustPhysics(int d) {
         auto& v = component(n.scale, row - 2);
         v = std::clamp(v + .05f * d, .25f, 1.f);
     }
+    else if (row == 5) n.passiveKJ = std::clamp(n.passiveKJ + 10*d, 0, 400);
 }
 
 void LinkedParticlesWorkspace::adjustPreview(int d) {
@@ -488,8 +538,12 @@ void LinkedParticlesWorkspace::adjustPreview(int d) {
 }
 
 vitru::EntitySample LinkedParticlesWorkspace::sampleDiagnostics() const {
-    return vitru::measureEntity(*this, states,
-        { lengthScales[lengthPreset], gravityLevels[gravityPreset], includeBase });
+    const vitru::DiagnosticSettings settings{ lengthScales[lengthPreset], gravityLevels[gravityPreset], includeBase };
+    if (damage.events().size() == 0) return vitru::measureEntity(*this, states, settings);
+    auto live = static_cast<const vitru::LinkedParticleAsset&>(*this);
+    for (int i = 0; i < NodeCount; ++i)
+        if (damage.detached(i)) live.nodes[i].enabled = false;
+    return vitru::measureEntity(live, states, settings);
 }
 
 void LinkedParticlesWorkspace::openDiagnostics() {
@@ -510,6 +564,141 @@ void LinkedParticlesWorkspace::adjustDiagnostics(int d) {
         includeBase = !includeBase;
         peakKinetic = 0;
     }
+}
+
+bool LinkedParticlesWorkspace::usable(int id) const {
+    return nodes[id].enabled && !damage.destroyed() && !damage.detached(id);
+}
+
+bool LinkedParticlesWorkspace::canHit() const {
+    return selected != Base && usable(selected);
+}
+
+void LinkedParticlesWorkspace::openDamage() {
+    page = Page::Damage;
+    panel = true;
+    row = historyOffset = 0;
+    if (selected == Base) {
+        select(Master);
+        page = Page::Damage;
+    }
+}
+
+void LinkedParticlesWorkspace::restoreDamage() {
+    damage.restore();
+    row = historyOffset = 0;
+    flashSeconds = 0;
+}
+
+void LinkedParticlesWorkspace::adjustDamage(int d) {
+    if (row == 0) {
+        int i = selected;
+        do { i = (i + d + NodeCount) % NodeCount; } while (i == Base || !nodes[i].enabled);
+        select(i);
+        page = Page::Damage;
+        flashSeconds = 0;
+    }
+    else if (row == 1) testKJ = std::clamp(testKJ + d*50, 50, 2500);
+    else if (row == 2) {
+        pathMode = (pathMode + d + 7) % 7;
+        flashSeconds = 0;
+    }
+    else if (row == 4) damage.setEnabled(!damage.enabled());
+    else if (row == 7) historyOffset = std::clamp(historyOffset+d,0,int(damage.events().size())-1);
+}
+
+void LinkedParticlesWorkspace::testImpact() {
+    if (!canHit()) return;
+    const auto poses = evaluate({},states);
+    const auto id = damage.nextImpact();
+    int hit = selected;
+    traceHit = traceStart = poses[selected].center;
+    if (pathMode) {
+        // Start outside the assembled rig. The ray may intercept a different part.
+        const float sign = pathMode % 2 ? 1.f : -1.f;
+        const auto direction = vgjoint::direction((pathMode-1)/2);
+        float reach = 0;
+        for (int i = 0; i < NodeCount; ++i)
+            if (nodes[i].enabled) reach = (std::max)(reach,
+                length(poses[i].center - traceHit) + nodes[i].radius);
+        traceStart = traceHit - sign * (reach + .01f) * direction;
+        const auto contact = vitru::traceLinked(*this,poses,damage,traceStart,traceHit);
+        hit = contact.node;
+        if (hit >= 0) traceHit = contact.point;
+    }
+    if (hit < 0) {
+        damage.miss(id);
+        historyOffset = 0;
+        flashSeconds = 0;
+    }
+    else if (submitImpact(hit,testKJ,id)) flashSeconds = .55;
+}
+
+bool LinkedParticlesWorkspace::submitImpact(int node, double energyKJ, std::uint64_t id) {
+    if (!active() || (page != Page::Preview && page != Page::Diagnostics &&
+        page != Page::Damage && page != Page::SubLink)) return false;
+    if (!damage.hitNode(*this,node,energyKJ,id)) return false;
+    historyOffset = 0;
+    flashSeconds = 0;
+    if (page == Page::SubLink && !usable(selected)) {
+        page = Page::Preview;
+        row = 0;
+    }
+    for (int i = 0; i < NodeCount; ++i) {
+        if (damage.detached(i) || damage.destroyed()) {
+            states[i].target = states[i].position;
+            states[i].velocity = 0;
+        }
+    }
+    if (!available(row)) row = 0;
+    return true;
+}
+
+void LinkedParticlesWorkspace::damagePanel(WorkspacePresentation& p) const {
+    p.panelContextLine = "MS_TEST - COMPONENT DAMAGE / EVENTS";
+    const auto& log = damage.events();
+    auto& control = p.sections.emplace_back();
+    control.heading = "Test impact";
+    int index = 0;
+    auto add = [&](string label, string value = {}) {
+        const int i = index++;
+        control.rows.push_back({ "[" + to_string(i+1) + "]: " + label,value,available(i),row == i && available(i) });
+    };
+    add("AIM AT",nodes[selected].name);
+    add("IMPACT kJ",to_string(testKJ));
+    add("PATH",paths[pathMode]);
+    add("TEST IMPACT");
+    add("AAPSA SWITCH",damage.enabled() ? "ON" : "OFF");
+    add("REPAIR GROUP",groupLabel(selected));
+    add("RESTORE ALL");
+    add("EVENT HISTORY",historyOffset ? to_string(historyOffset) + " BACK" : "LIVE");
+    add("BACK TO PREVIEW");
+
+    const auto power = damage.destroyed() ? string("UNIT LOST") : !damage.enabled() ? string("OFF") :
+        damage.online() ? string("ONLINE") : string("LOCKED ") + reading(damage.cooldown()) + " s";
+    auto& health = p.sections.emplace_back();
+    health.heading = "AAPSA   /   " + power + "   /   " + reading(damage.chargeKJ()) + " kJ";
+    auto integrity = [&](int id) {
+        const bool present = nodes[id].enabled;
+        const double hp = damage.integrity(vitru::damageGroup(id));
+        return !present ? string("--") : hp == 0 ? string("LOST") : reading(hp) + "%";
+    };
+    health.rows.push_back({ "Body / head",integrity(Master) + " / " + integrity(Neck),false,false });
+    health.rows.push_back({ "Left / right arm",integrity(LeftArm) + " / " + integrity(RightArm),false,false });
+    health.rows.push_back({ "Selected PAR",to_string(nodes[selected].passiveKJ) + " kJ",false,false });
+
+    auto& recent = p.sections.emplace_back();
+    recent.heading = "Events   /   newest first";
+    if (!log.size()) recent.rows.push_back({ "Press E on TEST IMPACT","",false,false });
+    for (int k = historyOffset; k < historyOffset+3 && k < int(log.size()); ++k)
+        recent.rows.push_back({ eventText(*log.find(log.latest()-k),*this),"",false,false });
+
+    auto& hud = p.runtimeStatus;
+    hud.objectLine = "AAPSA " + power + "    " + (log.size() ? eventText(*log.find(log.latest()),*this) : "READY");
+    hud.helpLine = panel ? "W/S: Select    A/D: Adjust    E: Activate    TAB: Hide    Q: Preview" :
+        "TAB: Show panel    RMB: Test menu    Q: Preview";
+    p.footerLine1 = "A/D: Adjust    E: Activate    History: D older / A newer / E live";
+    p.footerLine2 = "Q: Preview    Leaving Preview for Skeleton clears damage. Saves keep authored parts.";
 }
 
 void LinkedParticlesWorkspace::adjustSub(int d) {
@@ -572,6 +761,7 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
     else if (page == Page::Physics) adjustPhysics(d);
     else if (page == Page::Preview) adjustPreview(d);
     else if (page == Page::Diagnostics) adjustDiagnostics(d);
+    else if (page == Page::Damage) adjustDamage(d);
     else if (page == Page::SubLink) adjustSub(d);
     else if (row < 3) {
         auto& v = page == Page::Joint ? draft.joint : draft.child;
@@ -630,7 +820,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     }
     else if (page == Page::Physics) {
         if (row == 0) axis = (axis + 1) % 4;
-        if (row == 5) back(s);
+        if (row == 6) back(s);
     }
     else if (page == Page::Preview) {
         if (row == 1) states[selected] = {};
@@ -646,6 +836,19 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             refreshSlot();
         }
         else if (row == 8) openDiagnostics();
+        else if (row == 9) openDamage();
+    }
+    else if (page == Page::Damage) {
+        if (row == 3) testImpact();
+        else if (row == 4) damage.setEnabled(!damage.enabled());
+        else if (row == 5) {
+            damage.repair(vitru::damageGroup(selected));
+            historyOffset = 0;
+            row = 0;
+        }
+        else if (row == 6) restoreDamage();
+        else if (row == 7) historyOffset = 0;
+        else if (row == 8) back(s);
     }
     else if (page == Page::Diagnostics) {
         if (row == 1) states[selected] = {};
@@ -669,7 +872,8 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
                 page == Page::Configure ? row >= 2 && row <= 7 :
                 (page == Page::Preview || page == Page::Diagnostics) ? row == 1 :
-                page == Page::Physics ? row != 1 && row < 5 : page == Page::SubLink ? row >= 1 && row <= 4 : row < 3)));
+                page == Page::Damage ? row == 1 || row == 7 :
+                page == Page::Physics ? row != 1 && row < 6 : page == Page::SubLink ? row >= 1 && row <= 4 : row < 3)));
 }
 
 bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, WorkspaceServices & s) {
@@ -735,6 +939,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     for (int i = 0; i < NodeCount; i++) {
         const bool preview = editing && candidate == i;
         visible[i] = i == Master || (!setup && (nodes[i].enabled || (preview && page != Page::Joint)));
+        if (damage.detached(i)) visible[i] = false;
         centers[i] = asVec(poses[i].center);
         pivots[i] = asVec(poses[i].pivot);
         const auto q = poses[i].orientation;
@@ -898,7 +1103,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         marker(pivots[i], { 1,.85f,.12f }, 7);
     }
 
-    if ((page == Page::Preview || page == Page::SubLink || page == Page::Diagnostics) && visuals[selected]) {
+    if ((page == Page::Preview || page == Page::SubLink || page == Page::Diagnostics) && usable(selected) && visuals[selected]) {
         const auto& model = *visuals[selected];
         const float ratio = nodes[selected].radius / model.sourceRadius;
 
@@ -975,6 +1180,13 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             marker(com, { .02f,.07f,.12f }, 10);
             marker(com, { 1,1,1 }, 4);
         }
+    }
+    if (page == Page::Damage && flashSeconds > 0) {
+        const vec3 point = origin + asVec(traceHit);
+        glColor3f(1,.55f,.16f);
+        if (pathMode) line(origin + asVec(traceStart), point);
+        marker(point, {1,.26f,.12f}, 18);
+        marker(point, {1,.97f,.75f}, 9);
     }
     // Highlight the joint on top of the particle even at the default zero offset.
     if (editing && page == Page::Joint) {
@@ -1100,6 +1312,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add(n.kind == CollisionKind3D::Capsule ? "CAP RADIUS X/Z" : "SCALE X", distanceLabel(shape.scale.x));
             add("SCALE Y", distanceLabel(shape.scale.y));
             add("SCALE Z", distanceLabel(shape.scale.z));
+            add(string("PASSIVE kJ / ") + groupLabel(selected), selected == Base ? "N/A" : to_string(n.passiveKJ));
             add("SKELETON");
             p.footerLine2 = "E: Change mass step    Q: Back    Collision axes have a 0.0039 floor";
         }
@@ -1121,7 +1334,13 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add("CONFIGURATION / LOAD");
             section("Measurements");
             add("ENTITY COM AND ENERGY");
+            add("COMPONENT DAMAGE / EVENTS", damage.destroyed() ? "UNIT LOST" :
+                damage.detached(selected) ? "DETACHED" : "");
             p.footerLine2 = "Current / target    E: Reset joint    VLPA saves rest pose";
+        }
+        else if (page == Page::Damage) {
+            damagePanel(p);
+            return p;
         }
         else if (page == Page::Diagnostics) {
             const auto& n = nodes[selected];
@@ -1228,7 +1447,12 @@ WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
             if (page == Page::Preview) {
                 items.push_back({ "Reset all joints and sub-links",ResetRig,true });
                 items.push_back({ "Entity COM and energy",OpenDiagnostics,true });
+                items.push_back({ "Component damage and events",OpenDamage,true });
                 items.push_back({ "Save rest pose in selected slot",SaveRig,!occupied });
+            }
+            if (page == Page::Damage) {
+                items.push_back({ "Test impact",TestHit,canHit() });
+                items.push_back({ "Restore damage and AAPSA",RestoreDamage,true });
             }
             if (page == Page::Diagnostics)
                 items.push_back({ "Clear peak kinetic energy",ClearPeak,true });
@@ -1263,6 +1487,18 @@ bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices 
     if (page != Page::Skeleton) {
         if (command == BackPanel) {
             back(s); return true;
+        }
+        if (page == Page::Preview && command == OpenDamage) {
+            openDamage();
+            return true;
+        }
+        if (page == Page::Damage && command == TestHit && canHit()) {
+            testImpact();
+            return true;
+        }
+        if (page == Page::Damage && command == RestoreDamage) {
+            restoreDamage();
+            return true;
         }
         if (page == Page::Preview && command == OpenDiagnostics) {
             openDiagnostics();

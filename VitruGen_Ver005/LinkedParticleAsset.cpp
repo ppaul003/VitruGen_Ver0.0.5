@@ -146,6 +146,7 @@ namespace vitru {
                 v["role"] = num(uint(n.role));
                 v["motion"] = num(uint(n.motion));
                 v["massKg"] = num(n.mass);
+                if (i != Rig::Base) v["passiveKJ"] = num(n.passiveKJ);
                 v["radius"] = num(n.radius);
                 v["radiusConfigured"] = J(n.radiusConfigured);
                 v["shape"] = num(uint(n.kind));
@@ -218,6 +219,7 @@ namespace vitru {
                     "Duplicate or invalid MS_TEST node");
                 n.enabled = seen[i] = true;
                 n.mass = float(number(get(v, "massKg"), .001, 1.e8));
+                if (v.find("passiveKJ")) n.passiveKJ = integer(v, "passiveKJ", 0, 400);
                 n.radius = float(number(get(v, "radius"), .00390625, .015625));
                 n.radiusConfigured = flag(v, "radiusConfigured");
                 n.kind = CollisionKind3D(integer(v, "shape", 0, 2));

@@ -151,6 +151,9 @@
     <ClInclude Include="particleActuator.cuh" />
     <ClInclude Include="particleContact.cuh" />
     <ClInclude Include="particleDiagnostics.h" />
+    <ClInclude Include="simulationEvents.h" />
+    <ClInclude Include="componentDamage.h" />
+    <ClInclude Include="linkedImpact.h" />
     <ClInclude Include="particleJoint.cuh" />
     <ClInclude Include="particleRotation.cuh" />
     <ClInclude Include="ParticleSimWorkspace.h" />
