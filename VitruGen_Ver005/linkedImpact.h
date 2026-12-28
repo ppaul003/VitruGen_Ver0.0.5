@@ -23,9 +23,9 @@ namespace vitru {
         const float3 step = end - start;
         const double length2 = glm::dot(vec(step),vec(step));
         if (state.destroyed() || !(length2 > 0) || !std::isfinite(length2)) return result;
-        for (int i = 0; i < LinkedParticleAsset::NodeCount; ++i) {
+        for (int i = 0; i < rig.nodeCount(); ++i) {
             const auto& n = rig.nodes[i];
-            if (!n.enabled || damageGroup(i) == Component::None || state.detached(i)) continue;
+            if (!n.enabled || damageGroup(i,rig.skeletonType()) == Component::None || state.detached(i,rig.skeletonType())) continue;
             const auto inv = vgrotation::conjugate(poses[i].orientation);
             const V p = vec(vgrotation::rotate(inv,start - poses[i].center));
             const V v = vec(vgrotation::rotate(inv,step));

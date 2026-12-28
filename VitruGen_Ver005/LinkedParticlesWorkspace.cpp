@@ -21,7 +21,7 @@ namespace {
     using Layer = TheArbiter::ApplicationLayer;
     using glm::vec3;
 
-    constexpr const char* modes[] = { "MS_TEST", "MS_NODE", "VEHICLE_NODE", "SHIP_NODE" };
+    constexpr const char* modes[] = { "MS_TEST", "FRAME_Z50", "VEHICLE_NODE", "SHIP_NODE" };
 
     enum MenuCommand { 
         PickNode = 100, 
@@ -62,8 +62,8 @@ namespace {
         return labels[int(group)];
     }
 
-    const char* groupLabel(int node) {
-        return componentLabel(vitru::damageGroup(node));
+    const char* groupLabel(int node, vitru::LinkedSkeleton skeleton) {
+        return componentLabel(vitru::damageGroup(node, skeleton));
     }
 
     constexpr const char* paths[] = {"DIRECT", "+X", "-X", "+Y", "-Y", "+Z", "-Z"};
@@ -77,7 +77,7 @@ namespace {
         using K = vitru::EventKind;
         if (e.kind == K::Detached || e.kind == K::Destroyed || e.kind == K::Repaired)
             line += string("  ") + componentLabel(e.group);
-        else if (e.node >= 0 && e.node < rig.NodeCount)
+        else if (e.node >= 0 && e.node < rig.nodeCount())
             line += string("  ") + rig.nodes[e.node].name;
         if (e.energyKJ > 0) line += "  " + reading(e.energyKJ) + " kJ";
         return line;
@@ -196,7 +196,44 @@ struct LinkedParticlesWorkspace::Visual {
     }
 };
 
+struct LinkedParticlesWorkspace::StoredDraft {
+    vitru::LinkedParticleAsset asset;
+    array<unique_ptr<Visual>, MaxNodes> models;
+    int slot = 1;
+};
+
 LinkedParticlesWorkspace::LinkedParticlesWorkspace() = default;
+
+void LinkedParticlesWorkspace::switchSkeleton(vitru::LinkedSkeleton next) {
+    if (next == skeletonType()) return;
+    auto& previous = storedDrafts[int(skeletonType())];
+    previous = make_unique<StoredDraft>();
+    previous->asset = std::move(static_cast<vitru::LinkedParticleAsset&>(*this));
+    previous->models = std::move(visuals);
+    previous->slot = slot;
+    auto& incoming = storedDrafts[int(next)];
+    if (incoming) {
+        static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(incoming->asset);
+        visuals = std::move(incoming->models);
+        slot = incoming->slot;
+        incoming.reset();
+    }
+    else {
+        static_cast<vitru::LinkedParticleAsset&>(*this) = vitru::LinkedParticleAsset(next);
+        visuals = {};
+        slot = 1;
+    }
+    resetPose();
+    damage = {};
+    flashSeconds = 0;
+    historyOffset = subIndex = 0;
+    peakKinetic = 0;
+    includeBase = true;
+    targets = {};
+    loadRequested = false;
+    select(Master);
+    armed = picked = panel = false;
+}
 LinkedParticlesWorkspace::~LinkedParticlesWorkspace() = default;
 
 bool LinkedParticlesWorkspace::initialize(WorkspaceServices & s) {
@@ -234,6 +271,7 @@ void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
 
 void LinkedParticlesWorkspace::shutdown() {
     visuals = {};
+    storedDrafts = {};
     for (auto& node : nodes) node.bundle.reset();
 }
 
@@ -251,13 +289,13 @@ void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, Worksp
 
 void LinkedParticlesWorkspace::refreshSlot() {
     error_code ec;
-    occupied = std::filesystem::exists(vitru::vlpaFolder(project, slot), ec) || bool(ec);
+    occupied = std::filesystem::exists(vitru::vlpaFolder(project, slot, skeletonType()), ec) || bool(ec);
     confirmLoad = false;
 }
 
 void LinkedParticlesWorkspace::saveAssembly() {
     std::string error;
-    if (vitru::saveVlpa(*this, project, slot, error)) status = "Saved MS_TEST " + to_string(slot) + " (rest pose)";
+    if (vitru::saveVlpa(*this, project, slot, error)) status = string("Saved ") + name() + " " + to_string(slot) + " (rest pose)";
     else status = "Save failed: " + error.substr(0, 74);
     refreshSlot();
 }
@@ -268,16 +306,16 @@ void LinkedParticlesWorkspace::loadAssembly(WorkspaceServices & s) {
     confirmLoad = false;
 
     try {
-        vitru::LinkedParticleAsset staged;
+        vitru::LinkedParticleAsset staged(skeletonType());
         std::string error;
-        if (!vitru::loadVlpa(project, slot, staged, error)) throw runtime_error(error);
+        if (!vitru::loadVlpa(project, slot, staged, error, skeletonType())) throw runtime_error(error);
         decltype(visuals) replacement{};
-        for (int i = 0; i < NodeCount; i++) {
+        for (int i = 0; i < nodeCount(); i++) {
             const auto& bundle = staged.nodes[i].bundle;
             if (!bundle) continue;
             vitru::StaticParticleAsset asset;
             vitru::StaticAssetOperationReport report;
-            const auto manifest = vitru::vlpaFolder(project, slot) / "particles" / to_string(i) / bundle->manifest;
+            const auto manifest = vitru::vlpaFolder(project, slot, skeletonType()) / "particles" / to_string(i) / bundle->manifest;
             if (!s.renderer || !vitru::readStaticParticleSource(manifest, asset, report) ||
                 !(replacement[i] = Visual::upload(asset, *s.renderer)))
                 throw runtime_error(std::string("VSPA error at ") + staged.nodes[i].name);
@@ -293,7 +331,7 @@ void LinkedParticlesWorkspace::loadAssembly(WorkspaceServices & s) {
         select(Master);
         panel = true;
         arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
-        status = "Loaded MS_TEST " + to_string(slot);
+        status = string("Loaded ") + name() + " " + to_string(slot);
     }
 
     catch (const exception& e) {
@@ -347,8 +385,10 @@ bool LinkedParticlesWorkspace::assignNodeAsset(const vitru::StaticParticleAsset 
 }
 
 void LinkedParticlesWorkspace::cycleChild(int direction) {
-    for (int n = 1; n <= NodeCount; n++) {
-        const int i = (candidate + n * direction + NodeCount) % NodeCount;
+    const int count = nodeCount();
+    const int start = candidate < 0 ? (direction > 0 ? -1 : 0) : candidate;
+    for (int n = 1; n <= count; n++) {
+        const int i = (start + n * direction + 2 * count) % count;
         if (nodes[i].parent == selected) { 
             candidate = i; 
             return; 
@@ -359,7 +399,7 @@ void LinkedParticlesWorkspace::cycleChild(int direction) {
 
 string LinkedParticlesWorkspace::childDirection(int id) const {
     if (id < 0) return "NONE";
-    if (id == Base) return "TO BASE";
+    if (isPlatform(id)) return "TO BASE";
     string name = nodes[id].name;
     replace(name.begin(), name.end(), ' ', '_');
     return "TO " + name;
@@ -369,7 +409,7 @@ void LinkedParticlesWorkspace::select(int id) {
     selected = id;
     candidate = 0;
     cycleChild(1);
-    if (id == Master) candidate = Base;
+    if (id == Master) candidate = skeletonType() == vitru::LinkedSkeleton::MsTest ? int(Base) : int(Z50Pelvis);
     armed = false;
     picked = true;
     row = 0;
@@ -377,7 +417,7 @@ void LinkedParticlesWorkspace::select(int id) {
 }
 
 void LinkedParticlesWorkspace::startEdit(int id) {
-    if (id <= Master || id >= NodeCount) return;
+    if (id <= Master || id >= nodeCount() || !nodes[nodes[id].parent].enabled) return;
     selected = nodes[id].parent;
     candidate = id;
     draft = nodes[id].offset;
@@ -404,7 +444,7 @@ int LinkedParticlesWorkspace::rowCount() const {
 }
 
 bool LinkedParticlesWorkspace::available(int i) const {
-    if (arbiter->isDomainSelection()) return i != 2 || skeleton == 0;
+    if (arbiter->isDomainSelection()) return i != 2 || skeleton <= 1;
     if (arbiter->isWorkspaceConfiguration()) return true;
 
     const auto& node = nodes[selected];
@@ -413,24 +453,24 @@ bool LinkedParticlesWorkspace::available(int i) const {
         if (i == ChildNodeRow) return candidate >= 0;
     }
     else if (page == Page::Configure) {
-        if (i == 0 && candidate == Base) return false;
+        if (i == 0 && isPlatform(candidate)) return false;
         if (i >= 1 && i <= 4) return draft.kind != JointKind3D::Fixed;
     }
     else if (page == Page::Physics) {
-        if (i == 5) return selected != Base;
+        if (i == 5) return !isPlatform(selected);
         if (i >= 2 && i <= 4) return node.kind == CollisionKind3D::Ellipsoid ||
             (i == 2 && node.kind == CollisionKind3D::Capsule);
     }
     else if (page == Page::Damage) {
         if (i == 3) return canHit();
         if (i == 4) return !damage.destroyed();
-        if (i == 5) return !damage.destroyed() && selected != Base &&
-            damage.integrity(vitru::damageGroup(selected)) < 100;
+        if (i == 5) return !damage.destroyed() && !isPlatform(selected) &&
+            damage.integrity(vitru::damageGroup(selected, skeletonType())) < 100;
         if (i == 7) return damage.events().size() > 0;
     }
     else if (page == Page::Diagnostics) {
         if (i == 1) return usable(selected) && node.offset.kind != JointKind3D::Fixed;
-        if (i == 4) return nodes[Base].enabled;
+        if (i == 4) return isPlatform(Base) && nodes[Base].enabled;
     }
     else if (page == Page::Preview) {
         if (i == 1) return usable(selected) && node.offset.kind != JointKind3D::Fixed;
@@ -521,7 +561,7 @@ void LinkedParticlesWorkspace::adjustPhysics(int d) {
 void LinkedParticlesWorkspace::adjustPreview(int d) {
     if (row == 0) {
         int i = selected;
-        do { i = (i + d + NodeCount) % NodeCount; } while (!nodes[i].enabled);
+        do { i = (i + d + nodeCount()) % nodeCount(); } while (!nodes[i].enabled);
         const auto previous = page;
         select(i);
         if (previous == Page::Preview) preview();
@@ -541,8 +581,8 @@ vitru::EntitySample LinkedParticlesWorkspace::sampleDiagnostics() const {
     const vitru::DiagnosticSettings settings{ lengthScales[lengthPreset], gravityLevels[gravityPreset], includeBase };
     if (damage.events().size() == 0) return vitru::measureEntity(*this, states, settings);
     auto live = static_cast<const vitru::LinkedParticleAsset&>(*this);
-    for (int i = 0; i < NodeCount; ++i)
-        if (damage.detached(i)) live.nodes[i].enabled = false;
+    for (int i = 0; i < nodeCount(); ++i)
+        if (damage.detached(i, skeletonType())) live.nodes[i].enabled = false;
     return vitru::measureEntity(live, states, settings);
 }
 
@@ -567,18 +607,18 @@ void LinkedParticlesWorkspace::adjustDiagnostics(int d) {
 }
 
 bool LinkedParticlesWorkspace::usable(int id) const {
-    return nodes[id].enabled && !damage.destroyed() && !damage.detached(id);
+    return id >= 0 && id < nodeCount() && nodes[id].enabled && !damage.destroyed() && !damage.detached(id, skeletonType());
 }
 
 bool LinkedParticlesWorkspace::canHit() const {
-    return selected != Base && usable(selected);
+    return !isPlatform(selected) && usable(selected);
 }
 
 void LinkedParticlesWorkspace::openDamage() {
     page = Page::Damage;
     panel = true;
     row = historyOffset = 0;
-    if (selected == Base) {
+    if (isPlatform(selected)) {
         select(Master);
         page = Page::Damage;
     }
@@ -593,7 +633,7 @@ void LinkedParticlesWorkspace::restoreDamage() {
 void LinkedParticlesWorkspace::adjustDamage(int d) {
     if (row == 0) {
         int i = selected;
-        do { i = (i + d + NodeCount) % NodeCount; } while (i == Base || !nodes[i].enabled);
+        do { i = (i + d + nodeCount()) % nodeCount(); } while (isPlatform(i) || !nodes[i].enabled);
         select(i);
         page = Page::Damage;
         flashSeconds = 0;
@@ -618,7 +658,7 @@ void LinkedParticlesWorkspace::testImpact() {
         const float sign = pathMode % 2 ? 1.f : -1.f;
         const auto direction = vgjoint::direction((pathMode-1)/2);
         float reach = 0;
-        for (int i = 0; i < NodeCount; ++i)
+        for (int i = 0; i < nodeCount(); ++i)
             if (nodes[i].enabled) reach = (std::max)(reach,
                 length(poses[i].center - traceHit) + nodes[i].radius);
         traceStart = traceHit - sign * (reach + .01f) * direction;
@@ -644,8 +684,8 @@ bool LinkedParticlesWorkspace::submitImpact(int node, double energyKJ, std::uint
         page = Page::Preview;
         row = 0;
     }
-    for (int i = 0; i < NodeCount; ++i) {
-        if (damage.detached(i) || damage.destroyed()) {
+    for (int i = 0; i < nodeCount(); ++i) {
+        if (damage.detached(i, skeletonType()) || damage.destroyed()) {
             states[i].target = states[i].position;
             states[i].velocity = 0;
         }
@@ -655,7 +695,7 @@ bool LinkedParticlesWorkspace::submitImpact(int node, double energyKJ, std::uint
 }
 
 void LinkedParticlesWorkspace::damagePanel(WorkspacePresentation& p) const {
-    p.panelContextLine = "MS_TEST - COMPONENT DAMAGE / EVENTS";
+    p.panelContextLine = string(name()) + " - COMPONENT DAMAGE / EVENTS";
     const auto& log = damage.events();
     auto& control = p.sections.emplace_back();
     control.heading = "Test impact";
@@ -669,7 +709,7 @@ void LinkedParticlesWorkspace::damagePanel(WorkspacePresentation& p) const {
     add("PATH",paths[pathMode]);
     add("TEST IMPACT");
     add("AAPSA SWITCH",damage.enabled() ? "ON" : "OFF");
-    add("REPAIR GROUP",groupLabel(selected));
+    add("REPAIR GROUP",groupLabel(selected, skeletonType()));
     add("RESTORE ALL");
     add("EVENT HISTORY",historyOffset ? to_string(historyOffset) + " BACK" : "LIVE");
     add("BACK TO PREVIEW");
@@ -678,13 +718,18 @@ void LinkedParticlesWorkspace::damagePanel(WorkspacePresentation& p) const {
         damage.online() ? string("ONLINE") : string("LOCKED ") + reading(damage.cooldown()) + " s";
     auto& health = p.sections.emplace_back();
     health.heading = "AAPSA   /   " + power + "   /   " + reading(damage.chargeKJ()) + " kJ";
-    auto integrity = [&](int id) {
-        const bool present = nodes[id].enabled;
-        const double hp = damage.integrity(vitru::damageGroup(id));
+    using C = vitru::Component;
+    auto integrity = [&](C group) {
+        bool present = false;
+        for (int i = 0; i < nodeCount(); ++i)
+            if (nodes[i].enabled && vitru::damageGroup(i, skeletonType()) == group) present = true;
+        const double hp = damage.integrity(group);
         return !present ? string("--") : hp == 0 ? string("LOST") : reading(hp) + "%";
     };
-    health.rows.push_back({ "Body / head",integrity(Master) + " / " + integrity(Neck),false,false });
-    health.rows.push_back({ "Left / right arm",integrity(LeftArm) + " / " + integrity(RightArm),false,false });
+    health.rows.push_back({ "Body / head",integrity(C::Body) + " / " + integrity(C::Head),false,false });
+    health.rows.push_back({ "Left / right arm",integrity(C::LeftArm) + " / " + integrity(C::RightArm),false,false });
+    if (skeletonType() == vitru::LinkedSkeleton::FrameZ50)
+        health.rows.push_back({ "Left / right leg",integrity(C::LeftLeg) + " / " + integrity(C::RightLeg),false,false });
     health.rows.push_back({ "Selected PAR",to_string(nodes[selected].passiveKJ) + " kJ",false,false });
 
     auto& recent = p.sections.emplace_back();
@@ -740,7 +785,7 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
         switch (row) {
         case SelectParticleRow: {
             int i = selected;
-            do { i = (i + d + NodeCount) % NodeCount; } while (!nodes[i].enabled);
+            do { i = (i + d + nodeCount()) % nodeCount(); } while (!nodes[i].enabled);
             select(i);
             break;
         }
@@ -773,7 +818,8 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     if (!available(row)) return;
 
     if (arbiter->isDomainSelection()) {
-        if (row == 2 && skeleton == 0) {
+        if (row == 2 && skeleton <= 1) {
+            switchSkeleton(skeleton == 0 ? vitru::LinkedSkeleton::MsTest : vitru::LinkedSkeleton::FrameZ50);
             refreshSlot();
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
             row = 0;
@@ -805,7 +851,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     }
     else if (page == Page::Mesh && row == 3) {
         page = Page::Configure;
-        row = candidate == Base ? 8 : 0;
+        row = isPlatform(candidate) ? 8 : 0;
     }
     else if (page == Page::Mesh && row == 4) back(s);
     else if (page == Page::Configure) {
@@ -842,7 +888,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
         if (row == 3) testImpact();
         else if (row == 4) damage.setEnabled(!damage.enabled());
         else if (row == 5) {
-            damage.repair(vitru::damageGroup(selected));
+            damage.repair(vitru::damageGroup(selected, skeletonType()));
             historyOffset = 0;
             row = 0;
         }
@@ -898,7 +944,7 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         if (armed && a == Action::PointerDown && e.button == GLUT_LEFT_BUTTON) {
             int best = -1;
             double dist = 1.e20;
-            for (int i = 0; i < NodeCount; i++) {
+            for (int i = 0; i < nodeCount(); i++) {
                 const auto& t = targets[i];
                 if (t.radius <= 0) continue;
                 const double r = hypot(e.x - t.x, e.y - t.y);
@@ -932,14 +978,14 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     const bool setup = arbiter->isWorkspaceConfiguration();
     const bool editing = this->editing();
     const auto poses = evaluate(make_float3(origin.x, origin.y, origin.z), states, editing ? candidate : -1, &draft);
-    array<vec3, NodeCount> centers{}, pivots{};
-    array<bool, NodeCount> visible{};
-    array<mat4, NodeCount> rotations{};
+    array<vec3, MaxNodes> centers{}, pivots{};
+    array<bool, MaxNodes> visible{};
+    array<mat4, MaxNodes> rotations{};
 
-    for (int i = 0; i < NodeCount; i++) {
+    for (int i = 0; i < nodeCount(); i++) {
         const bool preview = editing && candidate == i;
         visible[i] = i == Master || (!setup && (nodes[i].enabled || (preview && page != Page::Joint)));
-        if (damage.detached(i)) visible[i] = false;
+        if (damage.detached(i, skeletonType())) visible[i] = false;
         centers[i] = asVec(poses[i].center);
         pivots[i] = asVec(poses[i].pivot);
         const auto q = poses[i].orientation;
@@ -980,7 +1026,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
 
-    for (int i = 0; i < NodeCount; i++) {
+    for (int i = 0; i < nodeCount(); i++) {
         if (!visible[i]) continue;
         const auto& node = nodes[i];
         const auto p = centers[i];
@@ -989,7 +1035,8 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         const bool hasMesh = !setup && visuals[i] != nullptr;
 
         const float4 color = 
-            i == Base ? make_float4(0, 1, .25f, 1) : i >= LeftHand ? make_float4(0, .25f, 1, 1) : make_float4(1, 0, 0, 1);
+            node.role == ParticleType3D::GroundContact ? make_float4(0, 1, .25f, 1) :
+            node.role == ParticleType3D::Hardpoint ? make_float4(0, .25f, 1, 1) : make_float4(1, 0, 0, 1);
 
         ParticleProxy3D proxy;
         proxy.position = make_float4(p.x, p.y, p.z, 1);
@@ -1089,7 +1136,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     glEnable(GL_POINT_SMOOTH);
     glLineWidth(2);
 
-    for (int i = 1; i < NodeCount; i++) {
+    for (int i = 1; i < nodeCount(); i++) {
         const bool preview = editing && i == candidate;
         if (!visible[i] && !preview) continue;
         if (preview) glColor3f(1, .8f, .2f);
@@ -1119,7 +1166,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         }
     }
 
-    if (visible[Base]) {
+    if (isPlatform(Base) && visible[Base]) {
         glColor3f(.22f, .65f, .44f);
         line(centers[Base] - vec3(.065f, 0, 0), centers[Base] + vec3(.065f, 0, 0));
         line(centers[Base] - vec3(0, 0, .065f), centers[Base] + vec3(0, 0, .065f));
@@ -1133,7 +1180,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     glGetIntegerv(GL_VIEWPORT, viewport);
     targets = {};
 
-    for (int i = 0; i < NodeCount; i++) {
+    for (int i = 0; i < nodeCount(); i++) {
         if (!visible[i]) continue;
         const auto p = centers[i];
         const bool focus = !setup && picked && (editing ? page != Page::Joint && i == candidate : i == selected);
@@ -1207,9 +1254,10 @@ WorkspacePresentation LinkedParticlesWorkspace::buildLayer1Presentation() const 
     auto p = vitru::grid3DSelectionPanel("LINKED_PARTICLES", row == 0);
     auto& list = p.sections.front().rows;
     list.push_back({ "[2]: SKELETON NODE",modes[skeleton],true,row == 1 });
-    list.push_back({ "[3]: PRESS E TO CONFIGURE SIM","",skeleton == 0,row == 2 && skeleton == 0 });
-    p.statusLine = skeleton == 0 ? "MS_TEST - FIXED PLATFORM" : "RESERVED - SELECT MS_TEST";
-    p.statusTone = skeleton == 0 ? WorkspaceStatusTone::Ready : WorkspaceStatusTone::Warning;
+    list.push_back({ "[3]: PRESS E TO CONFIGURE SIM","",skeleton <= 1,row == 2 && skeleton <= 1 });
+    p.statusLine = skeleton == 0 ? "MS_TEST - FIXED PLATFORM" :
+        skeleton == 1 ? "FRAME_Z50 - HUMANOID / 23 PARTICLES" : "RESERVED - SELECT MS_TEST OR FRAME_Z50";
+    p.statusTone = skeleton <= 1 ? WorkspaceStatusTone::Ready : WorkspaceStatusTone::Warning;
     p.footerLine1 = "W/S: Select list    A/D: Change value";
     p.footerLine2 = "E: Configure    Q: Back one layer";
     return p;
@@ -1240,11 +1288,11 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         p.layerLabel = "MODE: LINKED_PARTICLES";
         add("Z-POSITION", to_string(slice));
         add("Y-POSITION", to_string(height));
-        add("LOAD LINKED_PARTICLE ASSET", to_string(slot) + (occupied ? " / MS_TEST" : " / EMPTY"));
+        add("LOAD LINKED_PARTICLE ASSET", to_string(slot) + (occupied ? string(" / ") + name() : " / EMPTY"));
         add("PRESS E TO CONFIGURE SIM");
 
         p.statusLine = 
-            confirmLoad ? "E AGAIN TO REPLACE CURRENT RIG / Q CANCEL" : !status.empty() ? status : "MS_TEST - A/D CYCLES SAVED SLOTS";
+            confirmLoad ? "E AGAIN TO REPLACE CURRENT RIG / Q CANCEL" : !status.empty() ? status : string(name()) + " - A/D CYCLES SAVED SLOTS";
         if (confirmLoad || !status.empty()) p.statusTone = WorkspaceStatusTone::Warning;
     }
     else {
@@ -1256,7 +1304,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         p.footerLine2 = "TAB: Hide panel    Q: Back";
         auto& hud = p.runtimeStatus;
         hud.visible = true;
-        hud.titleLine = "LAYER 3 -> LINKED_PARTICLES / MS_TEST";
+        hud.titleLine = string("LAYER 3 -> LINKED_PARTICLES / ") + name();
         hud.contextLine = p.subLayerLabel;
         hud.objectLine = std::string("MASTER: COM    NODE: ") + nodes[selected].name;
 
@@ -1268,7 +1316,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         if (!status.empty()) hud.objectLine = status;
 
         if (page == Page::Skeleton) {
-            p.panelContextLine = "MS_TEST - SKELETON";
+            p.panelContextLine = string(name()) + " - SKELETON";
             list.heading = "Particle and connection";
             const auto& node = nodes[selected];
             add("SELECT PARTICLE", node.name);
@@ -1287,7 +1335,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add("RETURN TO CONFIGURATION");
         }
         else if (page == Page::Configure) {
-            p.panelContextLine = "MS_TEST - JOINT CONFIGURATION";
+            p.panelContextLine = string(name()) + " - JOINT CONFIGURATION";
             list.heading = std::string(nodes[selected].name) + " -> " + nodes[candidate].name;
             add("JOINT TYPE", jointNames[int(draft.kind)]);
             add("LOCAL AXIS", axes[draft.axis]);
@@ -1303,7 +1351,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add("MESH NODE");
         }
         else if (page == Page::Physics) {
-            p.panelContextLine = "MS_TEST - PARTICLE PROPERTIES";
+            p.panelContextLine = string(name()) + " - PARTICLE PROPERTIES";
             const auto& n = nodes[selected];
             list.heading = n.name;
             add("MASS KG", to_string(int(n.mass)) + " / STEP " + to_string(int(pow(10, axis))));
@@ -1312,12 +1360,12 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add(n.kind == CollisionKind3D::Capsule ? "CAP RADIUS X/Z" : "SCALE X", distanceLabel(shape.scale.x));
             add("SCALE Y", distanceLabel(shape.scale.y));
             add("SCALE Z", distanceLabel(shape.scale.z));
-            add(string("PASSIVE kJ / ") + groupLabel(selected), selected == Base ? "N/A" : to_string(n.passiveKJ));
+            add(string("PASSIVE kJ / ") + groupLabel(selected, skeletonType()), isPlatform(selected) ? "N/A" : to_string(n.passiveKJ));
             add("SKELETON");
             p.footerLine2 = "E: Change mass step    Q: Back    Collision axes have a 0.0039 floor";
         }
         else if (page == Page::Preview) {
-            p.panelContextLine = "MS_TEST - KINEMATIC PREVIEW";
+            p.panelContextLine = string(name()) + " - KINEMATIC PREVIEW";
             const auto& node = nodes[selected];
             const auto kind = node.offset.kind;
             list.heading = "Actuator";
@@ -1335,7 +1383,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             section("Measurements");
             add("ENTITY COM AND ENERGY");
             add("COMPONENT DAMAGE / EVENTS", damage.destroyed() ? "UNIT LOST" :
-                damage.detached(selected) ? "DETACHED" : "");
+                damage.detached(selected, skeletonType()) ? "DETACHED" : "");
             p.footerLine2 = "Current / target    E: Reset joint    VLPA saves rest pose";
         }
         else if (page == Page::Damage) {
@@ -1348,14 +1396,14 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             const auto& joint = states[selected];
             const double scale = lengthScales[lengthPreset];
             const auto sample = sampleDiagnostics();
-            p.panelContextLine = "MS_TEST - CENTER OF MASS AND ENERGY";
+            p.panelContextLine = string(name()) + " - CENTER OF MASS AND ENERGY";
             list.heading = "Kinematic preview";
             add("PARTICLE", n.name);
             add(jointNames[int(kind)], kind == JointKind3D::Fixed ? "LOCKED" :
                 unitLabel(joint.position, kind) + " / " + unitLabel(joint.target, kind));
             add("METERS PER UNIT", reading(scale));
             add("GRAVITY FOR PE", gravityLabels[gravityPreset]);
-            add("BASE MASS", !nodes[Base].enabled ? "NO BASE" : includeBase ? "INCLUDED" : "EXCLUDED");
+            add("BASE MASS", !isPlatform(Base) || !nodes[Base].enabled ? "NO BASE" : includeBase ? "INCLUDED" : "EXCLUDED");
             add("CLEAR PEAK KE");
             add("BACK TO PREVIEW");
             auto info = [&](string label, string value) {
@@ -1385,7 +1433,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             hud.helpLine = panel ? p.footerLine1 : "TAB: Show panel    RMB: Menu    Q: Preview";
         }
         else if (page == Page::SubLink) {
-            p.panelContextLine = "MS_TEST - SUB-LINK PREVIEW";
+            p.panelContextLine = string(name()) + " - SUB-LINK PREVIEW";
 
             const auto& v = *visuals[selected];
             const auto& def = v.definitions[subIndex];
@@ -1405,7 +1453,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         }
         else {
             const bool joint = page == Page::Joint;
-            p.panelContextLine = joint ? "MS_TEST - JOINT NODE" : "MS_TEST - MESH NODE";
+            p.panelContextLine = string(name()) + (joint ? " - JOINT NODE" : " - MESH NODE");
             const string connection = string(nodes[selected].name) + " -> " + childDirection(candidate);
 
             hud.objectLine = connection;
@@ -1461,9 +1509,9 @@ WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
         return menu;
     }
 
-    items.push_back({ "MS_TEST - Select particle",0,false });
+    items.push_back({ string(name()) + " - Select particle",0,false });
 
-    for (int i = 0; i < NodeCount; i++)
+    for (int i = 0; i < nodeCount(); i++)
         if (nodes[i].enabled) items.push_back({ string(i == selected ? "* " : "  ") + nodes[i].name, PickNode + i, true });
 
     items.push_back({ "Load / replace static particle",Load,true });
@@ -1528,7 +1576,7 @@ bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices 
         page = Page::Skeleton; row = ChildNodeRow; return true;
     }
 
-    if (command >= PickNode && command < PickNode + NodeCount && nodes[command - PickNode].enabled) select(command - PickNode);
+    if (command >= PickNode && command < PickNode + nodeCount() && nodes[command - PickNode].enabled) select(command - PickNode);
     else if (command == OpenPhysics) { panel = true; page = Page::Physics; row = 0; }
     else if (command == OpenPreview) preview();
     else if (command == Load) loadRequested = true;

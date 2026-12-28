@@ -10,11 +10,85 @@ using namespace std;
 
 namespace vitru {
     namespace fs = std::filesystem;
-    LinkedNode::LinkedNode(const char* label, int parentIndex, ParticleType3D type) : name(label) {
+    const char* skeletonName(LinkedSkeleton skeleton) {
+        switch (skeleton) {
+        case LinkedSkeleton::MsTest: return "MS_TEST";
+        case LinkedSkeleton::FrameZ50: return "FRAME_Z50";
+        }
+        throw invalid_argument("Unknown linked skeleton");
+    }
+
+    LinkedNode::LinkedNode(const char* label, int parentIndex, ParticleType3D type,
+        ParticleMotion3D motionType) : name(label) {
         parent = parentIndex;
         role = type;
         enabled = parent < 0;
-        if (enabled || type == ParticleType3D::GroundContact) motion = ParticleMotion3D::Static;
+        motion = motionType;
+    }
+
+    LinkedParticleAsset::LinkedParticleAsset(LinkedSkeleton skeleton) : skeleton_(skeleton) {
+        using Role = ParticleType3D;
+        using Motion = ParticleMotion3D;
+        if (skeleton == LinkedSkeleton::MsTest) {
+            nodes = {
+                {"COM/MASTER",-1,Role::Body,Motion::Static}, {"UPPER CHEST",Master},
+                {"NECK",Chest}, {"HEAD",Neck}, {"LEFT ARM",Chest}, {"RIGHT ARM",Chest},
+                {"LEFT HAND",LeftArm,Role::Hardpoint}, {"RIGHT HAND",RightArm,Role::Hardpoint},
+                {"LEFT STOW",Chest,Role::Hardpoint}, {"RIGHT STOW",Chest,Role::Hardpoint},
+                {"BASE NODE",Master,Role::GroundContact,Motion::Static}
+            };
+            return;
+        }
+        if (skeleton != LinkedSkeleton::FrameZ50) throw invalid_argument("Unknown linked skeleton");
+
+        nodes = {
+            {"COM/MASTER",-1,Role::Body,Motion::Static}, {"UPPER CHEST",Z50Master},
+            {"NECK",Z50Chest}, {"HEAD",Z50Neck}, {"PELVIS",Z50Master},
+            {"LEFT SHOULDER",Z50Chest}, {"LEFT UPPER ARM",Z50LeftShoulder},
+            {"LEFT ELBOW SERVO",Z50LeftUpperArm}, {"LEFT FOREARM",Z50LeftElbow},
+            {"LEFT HAND",Z50LeftForearm,Role::Hardpoint},
+            {"RIGHT SHOULDER",Z50Chest}, {"RIGHT UPPER ARM",Z50RightShoulder},
+            {"RIGHT ELBOW SERVO",Z50RightUpperArm}, {"RIGHT FOREARM",Z50RightElbow},
+            {"RIGHT HAND",Z50RightForearm,Role::Hardpoint},
+            {"LEFT THIGH",Z50Pelvis}, {"LEFT KNEE SERVO",Z50LeftThigh},
+            {"LEFT SHIN",Z50LeftKnee}, {"LEFT FOOT",Z50LeftShin,Role::GroundContact},
+            {"RIGHT THIGH",Z50Pelvis}, {"RIGHT KNEE SERVO",Z50RightThigh},
+            {"RIGHT SHIN",Z50RightKnee}, {"RIGHT FOOT",Z50RightShin,Role::GroundContact}
+        };
+
+        // Suggested neutral geometry, editable in the same Joint/Mesh/Configure pages.
+        // Y up, Z forward, left arm at -X. Only MASTER is committed initially.
+        auto hinge = [&](int id, float3 pivot, float3 child, uint axis, float low, float high) {
+            auto& j = nodes[id].offset;
+            j.kind = JointKind3D::Revolute;
+            j.axis = axis;
+            j.joint = pivot;
+            j.child = child;
+            j.lower = low * vgjoint::rad;
+            j.upper = high * vgjoint::rad;
+        };
+        hinge(Z50Chest, {0,.018f,0}, {0,.022f,0}, 1, -45,45);
+        hinge(Z50Neck, {0,.016f,0}, {0,.008f,0}, 0, -25,25);
+        hinge(Z50Head, {0,.008f,0}, {0,.013f,0}, 1, -90,90);
+        hinge(Z50Pelvis, {0,-.014f,0}, {0,-.016f,0}, 0, -30,30);
+        for (int side = 0; side < 2; ++side) {
+            const float x = side ? 1.f : -1.f;
+            const int arm = side ? Z50RightShoulder : Z50LeftShoulder;
+            hinge(arm, {x*.026f,.006f,0}, {x*.017f,0,0}, 2,
+                side ? 0.f : -90.f, side ? 90.f : 0.f);
+            hinge(arm+1, {0,-.012f,0}, {0,-.018f,0}, 1, -180,180);
+            hinge(arm+2, {0,-.018f,0}, {0,-.007f,0}, 0, -90,0);
+            hinge(arm+3, {0,-.007f,0}, {0,-.021f,0}, 0, -90,0);
+            hinge(arm+4, {0,-.020f,0}, {0,-.010f,0}, 1, -45,45);
+
+            const int leg = side ? Z50RightThigh : Z50LeftThigh;
+            hinge(leg, {x*.021f,-.012f,0}, {0,-.025f,0}, 0, -90,60);
+            hinge(leg+1, {0,-.025f,0}, {0,-.008f,0}, 0, 0,90);
+            hinge(leg+2, {0,-.008f,0}, {0,-.025f,0}, 0, 0,90);
+            hinge(leg+3, {0,-.025f,0}, {0,-.008f,.009f}, 0, -45,45);
+        }
+        // Feet are moving contact-capable links. Their toe meshes can use
+        // existing VSPA sub-links without adding any physical nodes.
     }
 
     LinkedParticleAsset::Poses LinkedParticleAsset::evaluate(float3 origin,
@@ -22,7 +96,7 @@ namespace vitru {
 
         Poses poses{};
         poses[Master].center = poses[Master].pivot = origin;
-        for (int i = 1; i < NodeCount; i++) {
+        for (int i = 1; i < nodeCount(); i++) {
             const auto& node = nodes[i];
             if (i == editing && draft) {
                 KinematicParticle3D copy = node;
@@ -37,7 +111,7 @@ namespace vitru {
     }
 
     void LinkedParticleAsset::advance(States& states, float dt) const {
-        for (int i = 1; i < NodeCount; i++) {
+        for (int i = 1; i < nodeCount(); i++) {
             const auto& n = nodes[i];
             if (n.enabled && n.motion == ParticleMotion3D::Kinematic)
                 vgactuator::advance(n.offset, n.drive, states[i], dt);
@@ -133,10 +207,10 @@ namespace vitru {
             J root = J::object(), list = J::array();
             root["schema"] = J("anaheim.vitrugen.linked-particle");
             root["version"] = num(1);
-            root["skeleton"] = J("MS_TEST");
+            root["skeleton"] = J(a.name());
             root["slice"] = num(a.slice);
             root["height"] = num(a.height);
-            for (int i = 0; i < Rig::NodeCount; ++i) {
+            for (int i = 0; i < a.nodeCount(); ++i) {
                 const auto& n = a.nodes[i];
                 if (!n.enabled) continue;
                 J v = J::object(), j = J::object();
@@ -146,7 +220,7 @@ namespace vitru {
                 v["role"] = num(uint(n.role));
                 v["motion"] = num(uint(n.motion));
                 v["massKg"] = num(n.mass);
-                if (i != Rig::Base) v["passiveKJ"] = num(n.passiveKJ);
+                if (!a.isPlatform(i)) v["passiveKJ"] = num(n.passiveKJ);
                 v["radius"] = num(n.radius);
                 v["radiusConfigured"] = J(n.radiusConfigured);
                 v["shape"] = num(uint(n.kind));
@@ -204,19 +278,21 @@ namespace vitru {
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
             check(parsed.success && str(root, "schema") == "anaheim.vitrugen.linked-particle" &&
-                str(root, "skeleton") == "MS_TEST" && integer(root, "version", 1, 1) == 1, "Unsupported VLPA");
-            Rig a;
+                integer(root, "version", 1, 1) == 1, "Unsupported VLPA");
+            const auto kind = str(root, "skeleton");
+            check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
+            Rig a(kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest);
             a.slice = integer(root, "slice", -63, 63);
             a.height = integer(root, "height", -63, 63);
             const auto& list = get(root, "nodes");
-            check(list.isArray() && list.arrayItems().size() <= Rig::NodeCount, "Invalid node table");
-            bool seen[Rig::NodeCount]{};
+            check(list.isArray() && list.arrayItems().size() <= a.nodes.size(), "Invalid node table");
+            bool seen[Rig::MaxNodes]{};
             for (const auto& v : list.arrayItems()) {
-                const int i = integer(v, "id", 0, Rig::NodeCount - 1);
+                const int i = integer(v, "id", 0, a.nodeCount() - 1);
                 auto& n = a.nodes[i];
-                check(!seen[i] && str(v, "name") == n.name && integer(v, "parent", -1, Rig::NodeCount - 1) == n.parent
+                check(!seen[i] && str(v, "name") == n.name && integer(v, "parent", -1, a.nodeCount() - 1) == n.parent
                     && integer(v, "motion", 0, 2) == int(n.motion) && integer(v, "role", 0, 4) == int(n.role),
-                    "Duplicate or invalid MS_TEST node");
+                    "Duplicate or invalid template node");
                 n.enabled = seen[i] = true;
                 n.mass = float(number(get(v, "massKg"), .001, 1.e8));
                 if (v.find("passiveKJ")) n.passiveKJ = integer(v, "passiveKJ", 0, 400);
@@ -248,7 +324,7 @@ namespace vitru {
                 }
             }
             check(seen[Rig::Master], "Missing MASTER");
-            for (int i = 1; i < Rig::NodeCount; i++)
+            for (int i = 1; i < a.nodeCount(); i++)
                 check(!seen[i] || seen[a.nodes[i].parent], "Missing parent node");
             return a;
         }
@@ -265,15 +341,16 @@ namespace vitru {
         }
     }
 
-    fs::path vlpaFolder(const fs::path& project, int slot) {
+    fs::path vlpaFolder(const fs::path& project, int slot, LinkedSkeleton skeleton) {
         check(!project.empty() && slot >= 1 && slot <= 99, "Invalid VLPA slot");
         return project / "OUTPUT" / "LINKED_PARTICLES" /
-            (string("MS_TEST_") + (slot < 10 ? "0" : "") + to_string(slot) + ".vlpa");
+            ((string(skeletonName(skeleton)) + "_") + (slot < 10 ? "0" : "") + to_string(slot) + ".vlpa");
     }
-    bool loadVlpa(const fs::path& project, int slot, Rig& output, string& error) {
+    bool loadVlpa(const fs::path& project, int slot, Rig& output, string& error, LinkedSkeleton skeleton) {
         error.clear();
         try {
-            auto candidate = decode(vlpaFolder(project, slot));
+            auto candidate = decode(vlpaFolder(project, slot, skeleton));
+            check(candidate.skeletonType() == skeleton, "VLPA template does not match slot");
             output = move(candidate);
             return true;
         }
@@ -285,7 +362,7 @@ namespace vitru {
         error.clear();
 
         try {
-            const auto dest = vlpaFolder(project, slot);
+            const auto dest = vlpaFolder(project, slot, a.skeletonType());
             check(!fs::exists(dest), "Occupied slot - choose an empty slot");
             fs::create_directories(dest.parent_path());
             stage = dest;
@@ -300,7 +377,7 @@ namespace vitru {
                 f.close();
                 check(bool(f), "VLPA write failed");
             };
-            for (int i = 0; i < Rig::NodeCount; i++) {
+            for (int i = 0; i < a.nodeCount(); i++) {
                 const auto& n = a.nodes[i];
                 if (n.enabled && n.bundle)
                     for (const auto& file : n.bundle->files)

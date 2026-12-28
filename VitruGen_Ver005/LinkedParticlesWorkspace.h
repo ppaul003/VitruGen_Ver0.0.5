@@ -48,7 +48,10 @@ private:
     static constexpr float kParticleRadiusDefault = 0.5f * (kParticleRadiusMin + kParticleRadiusMax);
     static constexpr float kParticleRadiusStep = (kParticleRadiusMax - kParticleRadiusMin) / 16.0f;
     struct Visual;
-    std::array<std::unique_ptr<Visual>, NodeCount> visuals;
+    std::array<std::unique_ptr<Visual>, MaxNodes> visuals;
+    struct StoredDraft;
+    std::array<std::unique_ptr<StoredDraft>, 2> storedDrafts;
+    void switchSkeleton(vitru::LinkedSkeleton next);
     States states{};
     vitru::ComponentDamage damage;
     int testKJ = 250, pathMode = 0, historyOffset = 0;
@@ -84,7 +87,7 @@ private:
     bool editing() const;
     int rowCount() const;
     struct Target { double x = 0, y = 0, radius = 0, depth = 1; };
-    std::array<Target, NodeCount> targets{};
+    std::array<Target, MaxNodes> targets{};
     TheArbiter* arbiter = nullptr;
     int skeleton = 0;
     int row = 0, selected = Master, candidate = Base;

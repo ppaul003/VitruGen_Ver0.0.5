@@ -19,9 +19,12 @@ namespace vitru {
     };
     std::shared_ptr<const VspaSnapshot> captureVspa(const StaticParticleAsset& asset);
 
+    enum class LinkedSkeleton { MsTest, FrameZ50 };
+    const char* skeletonName(LinkedSkeleton skeleton);
     enum class LinkedDisplay { Render, RenderAndCollision, Wireframe, Count };
     struct LinkedNode : KinematicParticle3D {
-        LinkedNode(const char* label, int parentIndex, ParticleType3D type = ParticleType3D::Body);
+        LinkedNode(const char* label, int parentIndex, ParticleType3D type = ParticleType3D::Body,
+            ParticleMotion3D motion = ParticleMotion3D::Kinematic);
         const char* name;
         bool radiusConfigured = false;
         int passiveKJ = 50; // passive protection threshold per particle
@@ -36,23 +39,33 @@ namespace vitru {
             LeftStow, RightStow, Base, NodeCount
         };
 
-        using Poses = std::array<ParticlePose3D, NodeCount>;
-        using States = std::array<ParticleJointState3D, NodeCount>;
-        int slice = 0, height = 0;
+        // Preserve the original MS_TEST IDs for version-1 VLPA files.
+        // FRAME_Z50 has its own parent-first IDs, with the same master at zero.
+        enum Z50Id {
+            Z50Master, Z50Chest, Z50Neck, Z50Head, Z50Pelvis,
+            Z50LeftShoulder, Z50LeftUpperArm, Z50LeftElbow, Z50LeftForearm, Z50LeftHand,
+            Z50RightShoulder, Z50RightUpperArm, Z50RightElbow, Z50RightForearm, Z50RightHand,
+            Z50LeftThigh, Z50LeftKnee, Z50LeftShin, Z50LeftFoot,
+            Z50RightThigh, Z50RightKnee, Z50RightShin, Z50RightFoot, FrameZ50NodeCount
+        };
+        static constexpr int MaxNodes = FrameZ50NodeCount;
+        using Poses = std::array<ParticlePose3D, MaxNodes>;
+        using States = std::array<ParticleJointState3D, MaxNodes>;
 
-        std::array<LinkedNode, NodeCount> nodes{ {
-            {"COM/MASTER",-1}, {"UPPER CHEST",Master}, {"NECK",Chest}, {"HEAD",Neck},
-            {"LEFT ARM",Chest}, {"RIGHT ARM",Chest},
-            {"LEFT HAND",LeftArm,ParticleType3D::Hardpoint},
-            {"RIGHT HAND",RightArm,ParticleType3D::Hardpoint},
-            {"LEFT STOW",Chest,ParticleType3D::Hardpoint},
-            {"RIGHT STOW",Chest,ParticleType3D::Hardpoint},
-            {"BASE NODE",Master,ParticleType3D::GroundContact}
-        } };
+        explicit LinkedParticleAsset(LinkedSkeleton skeleton = LinkedSkeleton::MsTest);
+        LinkedSkeleton skeletonType() const { return skeleton_; }
+        const char* name() const { return skeletonName(skeleton_); }
+        int nodeCount() const { return static_cast<int>(nodes.size()); }
+        bool isPlatform(int id) const { return skeleton_ == LinkedSkeleton::MsTest && id == Base; }
+
+        int slice = 0, height = 0;
+        std::vector<LinkedNode> nodes;
 
         Poses evaluate(float3 origin, const States& states, int editing = -1,
             const ParticleJoint3D* draft = nullptr) const;
         void advance(States& states, float dt) const;
+    private:
+        LinkedSkeleton skeleton_;
     };
 
     struct LinkedEmitterPose {
@@ -63,11 +76,12 @@ namespace vitru {
         const SubLinkPreviewTransform& link, const SubLinkEmitterDefinition& emitter);
 
     // Each save creates a fresh slot. Load stages the entire assembly before publishing.
-    std::filesystem::path vlpaFolder(const std::filesystem::path& project, int slot);
+    std::filesystem::path vlpaFolder(const std::filesystem::path& project, int slot,
+        LinkedSkeleton skeleton = LinkedSkeleton::MsTest);
     bool saveVlpa(const LinkedParticleAsset& asset, const std::filesystem::path& project,
         int slot, std::string& error);
 
     bool loadVlpa(const std::filesystem::path& project, int slot, LinkedParticleAsset& output,
-        std::string& error);
+        std::string& error, LinkedSkeleton skeleton = LinkedSkeleton::MsTest);
 }
 #endif

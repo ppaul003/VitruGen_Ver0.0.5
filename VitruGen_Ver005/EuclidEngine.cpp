@@ -1019,7 +1019,7 @@ void EuclidEngine::openStaticParticleLoadPanel(StaticAssetJobKind kind) {
 
 	const bool reference = kind == StaticAssetJobKind::Reference;
 	m_staticAssetPanel.titleText = kind == StaticAssetJobKind::LinkedNode
-		? "MS_TEST - ASSIGN STATIC PARTICLE" : kind == StaticAssetJobKind::SubLinkMesh
+		? "LINKED_PARTICLES - ASSIGN STATIC PARTICLE" : kind == StaticAssetJobKind::SubLinkMesh
 		? "VITRUGEN SUB-LINK OBJ LOAD" :
 		reference ? "VITRUGEN REFERENCE MODEL LOAD" : "VITRUGEN STATIC PARTICLE LOAD";
 

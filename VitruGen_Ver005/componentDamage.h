@@ -7,9 +7,24 @@
 #include <cmath>
 
 namespace vitru {
-    // MS_TEST owns the mapping. Stow sockets are children of the chest.
-    inline Component damageGroup(int id) {
+    // A slot ID only identifies a component within its own skeleton template.
+    inline Component damageGroup(int id, LinkedSkeleton skeleton = LinkedSkeleton::MsTest) {
         using R = LinkedParticleAsset;
+        if (skeleton == LinkedSkeleton::FrameZ50) {
+            switch (id) {
+            case R::Z50Master: case R::Z50Chest: case R::Z50Pelvis: return Component::Body;
+            case R::Z50Neck: case R::Z50Head: return Component::Head;
+            case R::Z50LeftShoulder: case R::Z50LeftUpperArm: case R::Z50LeftElbow:
+            case R::Z50LeftForearm: case R::Z50LeftHand: return Component::LeftArm;
+            case R::Z50RightShoulder: case R::Z50RightUpperArm: case R::Z50RightElbow:
+            case R::Z50RightForearm: case R::Z50RightHand: return Component::RightArm;
+            case R::Z50LeftThigh: case R::Z50LeftKnee: case R::Z50LeftShin:
+            case R::Z50LeftFoot: return Component::LeftLeg;
+            case R::Z50RightThigh: case R::Z50RightKnee: case R::Z50RightShin:
+            case R::Z50RightFoot: return Component::RightLeg;
+            default: return Component::None;
+            }
+        }
         switch (id) {
         case R::Master: case R::Chest: case R::LeftStow: case R::RightStow: return Component::Body;
         case R::Head: case R::Neck: return Component::Head;
@@ -54,8 +69,8 @@ namespace vitru {
         bool immobilized() const {
             return integrity(Component::LeftLeg) <= 0 || integrity(Component::RightLeg) <= 0;
         }
-        bool detached(int node) const {
-            const auto g = damageGroup(node);
+        bool detached(int node, LinkedSkeleton skeleton = LinkedSkeleton::MsTest) const {
+            const auto g = damageGroup(node, skeleton);
             return g != Component::Body && g != Component::None && integrity(g) <= 0;
         }
         double chargeKJ() const { return charge; }
@@ -137,8 +152,8 @@ namespace vitru {
         }
 
         bool hitNode(const LinkedParticleAsset& rig, int node, double energyKJ, std::uint64_t id) {
-            if (node < 0 || node >= LinkedParticleAsset::NodeCount || !rig.nodes[node].enabled) return false;
-            return apply({id,node,damageGroup(node),energyKJ,double(rig.nodes[node].passiveKJ)});
+            if (node < 0 || node >= rig.nodeCount() || !rig.nodes[node].enabled) return false;
+            return apply({id,node,damageGroup(node,rig.skeletonType()),energyKJ,double(rig.nodes[node].passiveKJ)});
         }
     };
 }

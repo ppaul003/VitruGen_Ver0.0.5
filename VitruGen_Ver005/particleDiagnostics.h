@@ -7,7 +7,7 @@
 #include <cmath>
 
 namespace vitru {
-    // Host-side measurements of the anchored MS_TEST preview. No solver writes.
+    // Host-side measurements of the anchored linked preview. No solver writes.
     struct DiagnosticSettings {
         double metersPerUnit = 1.0;
         double gravity = 9.80665; // magnitude along -Y, for potential energy only
@@ -22,7 +22,7 @@ namespace vitru {
     };
 
     struct EntitySample {
-        std::array<LinkSample, LinkedParticleAsset::NodeCount> links{};
+        std::array<LinkSample, LinkedParticleAsset::MaxNodes> links{};
         int count = 0;
         double mass = 0;
         glm::dvec3 center{ 0.0 }; // meters relative to MASTER, in world axes
@@ -47,8 +47,8 @@ namespace vitru {
         if (!rig.nodes[Rig::Master].enabled || !std::isfinite(scale) || scale <= 0 ||
             !std::isfinite(gravity) || gravity < 0) return {};
 
-        // Validate before indexing through the parent-first MS_TEST tree.
-        for (int i = 0; i < Rig::NodeCount; i++) {
+        // Validate before indexing through the parent-first skeleton tree.
+        for (int i = 0; i < rig.nodeCount(); i++) {
             const auto& n = rig.nodes[i];
             if (!n.enabled) continue;
             if (i && (n.parent < 0 || n.parent >= i || !rig.nodes[n.parent].enabled)) return {};
@@ -60,9 +60,9 @@ namespace vitru {
         // Evaluate near zero to avoid subtracting the workspace placement from small offsets.
         const auto pose = rig.evaluate({}, states);
         EntitySample out;
-        for (int i = 0; i < Rig::NodeCount; i++) {
+        for (int i = 0; i < rig.nodeCount(); i++) {
             const auto& n = rig.nodes[i];
-            if (!n.enabled || (i == Rig::Base && !settings.includeBase)) continue;
+            if (!n.enabled || (rig.isPlatform(i) && !settings.includeBase)) continue;
             const auto& p = pose[i];
             const V x = scale * vec(p.center);
             auto& link = out.links[i];
@@ -101,7 +101,7 @@ namespace vitru {
 
         out.center /= out.mass;
         out.velocity = out.momentum / out.mass;
-        for (int i = 0; i < Rig::NodeCount; i++) {
+        for (int i = 0; i < rig.nodeCount(); i++) {
             const auto& link = out.links[i];
             if (!link.included) continue;
             const V r = scale * vec(pose[i].center) - out.center;
