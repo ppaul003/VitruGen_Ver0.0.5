@@ -52,6 +52,7 @@ struct WorkspacePanelRow {
 
 	WorkspaceStatusTone tone =
 		WorkspaceStatusTone::Neutral;
+	float sliderFraction = -1.f; // [0,1] for adjustable dimensions
 };
 
 struct WorkspacePanelSection {

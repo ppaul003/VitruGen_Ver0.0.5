@@ -12,6 +12,7 @@
 #include <filesystem>
 
 #include "renderer_Euclid.h"
+#include "particleRotation.cuh"
 #include "render_utils.h"
 #include "ObjMtlImporter.h"
 #include "PngImage.h"
@@ -1584,6 +1585,7 @@ void EuclidRenderer::_initGL() {
     m_meshUseEmissiveLocation = -1;
     m_meshEmissiveFactorLocation = -1;
     m_meshEmissiveIntensityLocation = -1;
+        m_meshEmissiveTexelLocation = -1;
 
     if (m_meshProgram) {
 
@@ -1623,6 +1625,7 @@ void EuclidRenderer::_initGL() {
             glGetUniformLocation(m_meshProgram, "uEmissiveFactor");
         m_meshEmissiveIntensityLocation =
             glGetUniformLocation(m_meshProgram, "uEmissiveIntensity");
+    m_meshEmissiveTexelLocation = glGetUniformLocation(m_meshProgram, "uEmissiveTexel");
 
         if (m_meshColorLocation < 0) {
             printf(
@@ -2329,6 +2332,77 @@ void EuclidRenderer::displayGrid() {
 }
 // --- <\TESSERACT OBJECT> ---
 
+// The caller supplies the local frame for both single and linked proxies.
+void EuclidRenderer::drawLocalCollisionShape(const ParticleShape3D& shape, float radius) {
+    GLint previousProgram = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previousProgram);
+    glPushMatrix();
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glUseProgram(0);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glColor3f(.15f, .95f, 1.f);
+    glLineWidth(1.4f);
+    const auto a = vgrotation::axes(shape, radius);
+    if (shape.kind == CollisionKind3D::Ellipsoid) {
+        glScalef(a.x, a.y, a.z);
+        glutWireSphere(1, 16, 12);
+    }
+    else {
+        const float half = radius - a.x;
+
+        for (int side : {-1, 1}) {
+            glPushMatrix();
+            glTranslatef(0, side * half, 0);
+
+            for (int ring = 0; ring < 6; ring++) {
+                const float lat = ring * 1.57079633f / 6;
+                glBegin(GL_LINE_LOOP);
+
+                for (int k = 0; k < 24; k++) {
+                    const float angle = k * 6.2831853f / 24;
+                    glVertex3f(
+                        a.x * cos(lat) * cos(angle),
+                        side * a.x * sin(lat),
+                        a.x * cos(lat) * sin(angle)
+                    );
+                }
+                glEnd();
+            }
+
+            for (int k = 0; k < 12; k++) {
+                const float angle = k * 6.2831853f / 12;
+                glBegin(GL_LINE_STRIP);
+
+                for (int ring = 0; ring <= 6; ring++) {
+                    const float lat = ring * 1.57079633f / 6;
+                    glVertex3f(
+                        a.x * cos(lat) * cos(angle),
+                        side * a.x * sin(lat),
+                        a.x * cos(lat) * sin(angle)
+                    );
+                }
+
+                glEnd();
+            }
+            glPopMatrix();
+        }
+
+        for (int k = 0; k < 12; k++) {
+            float angle = k * 6.2831853f / 12;
+            float x = a.x * cos(angle), z = a.x * sin(angle);
+            glBegin(GL_LINES);
+            glVertex3f(x, -half, z);
+            glVertex3f(x, half, z);
+            glEnd();
+        }
+    }
+    glPopAttrib();
+    glPopMatrix();
+    glUseProgram(previousProgram);
+}
+
 void EuclidRenderer::displayParticleWorkspace(
     float thetaRad,
     float phiRad,
@@ -2349,7 +2423,8 @@ void EuclidRenderer::displayParticleWorkspace(
     const SubLinkMeshPreview* attachments,
     size_t attachmentCount,
     const SubLinkEmitterPreview* emitters,
-    size_t emitterCount) {
+    size_t emitterCount,
+    const ParticleShape3D& shape) {
 
     if (!m_psystem) return;
 
@@ -2431,15 +2506,16 @@ void EuclidRenderer::displayParticleWorkspace(
 
     if (particleVisible) {
         if (useMeshRender && hasParticleMeshOBJ()) {
+            // Dense triangle selection outlines obscure painted details on filled meshes.
             drawParticleMeshOBJ(
                 p,
                 c,
-                selected,
+                selected && wireframe,
                 fillMeshBounds,
                 wireframe
             );
         }
-        else if (wireframe) {
+        else if (wireframe && (!showCollisionProxy || shape.kind == CollisionKind3D::Sphere)) {
             const float4 wireColor = selected
                 ? make_float4(1.0f, 0.55f, 0.06f, 1.0f)
                 : c;
@@ -2452,8 +2528,8 @@ void EuclidRenderer::displayParticleWorkspace(
                 false
             );
         }
-        else {
-            // Normal shaded sphere pass.
+        else if (!showCollisionProxy || shape.kind == CollisionKind3D::Sphere) {
+            // While fitting a non-spherical proxy, only draw its wire guide below.
             drawParticleSphere(
                 m_program0,
                 pos,
@@ -2483,9 +2559,13 @@ void EuclidRenderer::displayParticleWorkspace(
             }
         }
 
-        // The only operational collision proxy in this sprint is the
-        // particle sphere. Reserved proxy selections never alter this pass.
-        if (showCollisionProxy) {
+        if (showCollisionProxy && shape.kind != CollisionKind3D::Sphere) {
+            glPushMatrix();
+            glTranslatef(pos[0], pos[1], pos[2]);
+            drawLocalCollisionShape(shape, rad);
+            glPopMatrix();
+        }
+        else if (showCollisionProxy) {
             drawParticleWireSphere(
                 p,
                 make_float4(0.15f, 0.95f, 1.0f, 1.0f),
@@ -2499,7 +2579,7 @@ void EuclidRenderer::displayParticleWorkspace(
             drawParticleRenderCage(p);
         }
 
-        // Each attachment is a separate render resource; the particle still has one collision sphere.
+        // Each attachment is a separate render resource; the particle still has one collision proxy.
         for (size_t i = 0; attachments && i < attachmentCount; ++i) {
             const auto& attachment = attachments[i];
             const auto* mesh = attachment.mesh;
@@ -5668,11 +5748,11 @@ void EuclidRenderer::drawMesh(const ParticleMesh& mesh, const vec3& position, fl
             reinterpret_cast<const GLvoid*>(offsetof(ParticleMeshVertex, texcoord)));
     }
 
-    auto findTextureHandle = [&](const std::string& id) {
+    auto findMap = [&](const std::string& id) -> const ParticleMeshTexture* {
         for (const ParticleMeshTexture& texture : mesh.textures) {
-            if (texture.id == id) return texture.handle;
+            if (texture.id == id) return &texture;
         }
-        return static_cast<GLuint>(0);
+        return nullptr;
     };
 
     auto drawRanges = [&](bool selectionOverride) {
@@ -5687,12 +5767,12 @@ void EuclidRenderer::drawMesh(const ParticleMesh& mesh, const vec3& position, fl
                 range.materialIndex < mesh.materials.size()
                 ? &mesh.materials[range.materialIndex]
                 : nullptr;
-            GLuint textureHandle = material
-                ? findTextureHandle(material->baseColorTextureId)
-                : 0;
-            GLuint emissiveHandle = material
-                ? findTextureHandle(material->emissiveTextureId)
-                : 0;
+            const auto* baseMap = material ? findMap(material->baseColorTextureId) : nullptr;
+            const auto* emissionMap = material ? findMap(material->emissiveTextureId) : nullptr;
+            const GLuint textureHandle = baseMap ? baseMap->handle : 0;
+            const GLuint emissiveHandle = emissionMap ? emissionMap->handle : 0;
+            if (m_meshEmissiveTexelLocation >= 0 && emissionMap)
+                glUniform2f(m_meshEmissiveTexelLocation, emissionMap->du, emissionMap->dv);
             const bool useTexture = textureHandle != 0 &&
                 m_meshTexcoordAttributeLocation >= 0 && !selectionOverride;
             const bool useEmissive = emissiveHandle != 0 &&
@@ -5719,7 +5799,7 @@ void EuclidRenderer::drawMesh(const ParticleMesh& mesh, const vec3& position, fl
             if (m_meshUseEmissiveLocation >= 0)
                 glUniform1i(m_meshUseEmissiveLocation, useEmissive ? 1 : 0);
             if (m_meshEmissiveFactorLocation >= 0) {
-                if (material && !selectionOverride)
+                if (material && !selectionOverride && (material->emissiveTextureId.empty() || useEmissive))
                     glUniform3f(m_meshEmissiveFactorLocation,
                         material->emissiveFactor[0],
                         material->emissiveFactor[1],
@@ -6905,7 +6985,7 @@ bool EuclidRenderer::uploadStaticMesh(
 
         if (uploadTexture(handle, texture.pixels.data(), texture.width, texture.height,
             texture.colorSpace == vitru::TextureColorSpace::SRGB)) {
-            mesh.textures.push_back({ texture.id, handle });
+            mesh.textures.push_back({ texture.id, handle, 1.f / texture.width, 1.f / texture.height });
         }
         else {
             mesh.clear();

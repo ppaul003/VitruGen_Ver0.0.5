@@ -245,6 +245,38 @@ void mergeManifestMetadata(const StaticParticleAsset& manifest, StaticParticleAs
 	source.sourceUnits = manifest.source.sourceUnits;
 	source.sourceUpAxis = manifest.source.sourceUpAxis;
 	imported.source = std::move(source);
+	// Our OBJ importer prepends a fallback "Default Material" on every read.
+	// Matching by name alone loses the painted slot when names are repeated.
+	// Reuse VSPA indices when the OBJ layout and the MTL table still agree.
+	const auto matchesBundle = [&]() {
+		if (manifest.materials.empty() || imported.materials.size() != manifest.materials.size() + 1)
+			return false;
+		for (std::size_t i = 0; i < manifest.materials.size(); ++i) {
+			const auto& slot = manifest.materials[i];
+			const auto& mtl = imported.materials[i + 1];
+			if (slot.name != mtl.name) return false;
+			if ((!mtl.baseColorTextureId.empty() && !manifest.findTexture(slot.baseColorTextureId)) ||
+				(!mtl.emissiveTextureId.empty() && !manifest.findTexture(slot.emissiveTextureId))) return false;
+		}
+		if (manifest.submeshes.empty())
+			return manifest.materials.size() == 1 && imported.submeshes.size() == 1;
+		if (manifest.submeshes.size() != imported.submeshes.size()) return false;
+		for (std::size_t i = 0; i < manifest.submeshes.size(); ++i) {
+			const auto& src = manifest.submeshes[i];
+			const auto& obj = imported.submeshes[i];
+			if (src.firstIndex != obj.firstIndex || src.indexCount != obj.indexCount ||
+				src.materialIndex >= manifest.materials.size() || obj.materialIndex >= imported.materials.size() ||
+				manifest.materials[src.materialIndex].name != imported.materials[obj.materialIndex].name) return false;
+		}
+		return true;
+	};
+	if (matchesBundle()) {
+		imported.materials = manifest.materials;
+		imported.textures = manifest.textures;
+		if (manifest.submeshes.empty()) imported.submeshes.front().materialIndex = 0;
+		else imported.submeshes = manifest.submeshes;
+		return;
+	}
 	for (const TextureResource& texture : manifest.textures) {
 		if (!imported.findTexture(texture.id)) imported.textures.push_back(texture);
 	}
@@ -270,6 +302,16 @@ fs::path textureSourcePath(const TextureResource& texture, const fs::path& root)
 	const fs::path relative = root / fs::path(texture.relativePath);
 	if (fs::is_regular_file(relative, error)) return relative;
 	return {};
+}
+
+// TextureMap paints in GL order. PNG scanlines start at the opposite edge.
+void flipTextureRows(ImageRGBA8& image) {
+	const std::size_t stride = static_cast<std::size_t>(image.width) * 4u;
+	for (std::uint32_t y = 0; y < image.height / 2u; ++y) {
+		auto a = image.pixels.begin() + y * stride;
+		auto b = image.pixels.begin() + (image.height - 1u - y) * stride;
+		std::swap_ranges(a, a + stride, b);
+	}
 }
 
 // Each attachment has its own namespace for geometry, material slots and
@@ -311,12 +353,7 @@ bool writeAttachmentBundle(SubLinkDefinition& link, const fs::path& temporary,
 		if (hasPixels) {
 			// CPU pixels have already been flipped for GL; flip back for a portable PNG.
 			ImageRGBA8 image{ texture.width, texture.height, texture.pixels };
-			const std::size_t stride = static_cast<std::size_t>(image.width) * 4u;
-			for (std::uint32_t y = 0; y < image.height / 2u; ++y) {
-				auto a = image.pixels.begin() + y * stride;
-				auto b = image.pixels.begin() + (image.height - 1u - y) * stride;
-				std::swap_ranges(a, a + stride, b);
-			}
+			flipTextureRows(image);
 			if (!writePngImage(target, image, &writeError)) { report.errors.push_back(writeError); return false; }
 		}
 		else if (!source.empty() && lowerText(source.extension().string()) == ".png") {
@@ -324,8 +361,9 @@ bool writeAttachmentBundle(SubLinkDefinition& link, const fs::path& temporary,
 			if (ec) { report.errors.push_back("Attachment texture copy failed: " + source.string()); return false; }
 		}
 		else {
-			report.warnings.push_back(subLinkSlotName(link.slotIndex) + ": missing/unsupported texture replaced by white: " + texture.relativePath);
-			if (!writePngImage(target, makeSolidImage(4u, 4u, 255u, 255u, 255u), &writeError)) {
+			report.warnings.push_back(subLinkSlotName(link.slotIndex) + ": missing/unsupported texture fallback: " + texture.relativePath);
+			const auto value = texture.usage == TextureUsage::Emissive ? 0u : 255u;
+			if (!writePngImage(target, makeSolidImage(4u, 4u, value, value, value), &writeError)) {
 				report.errors.push_back(writeError); return false;
 			}
 		}
@@ -543,12 +581,7 @@ bool exportStaticParticleAssemblyObj(const StaticParticleAsset& asset,
 		ImageRGBA8 image{ texture.width, texture.height, texture.pixels };
 		bool written = false;
 		if (texture.type == TextureType::Texture2D && texture.loaded && image.valid()) {
-			const std::size_t stride = static_cast<std::size_t>(image.width) * 4u;
-			for (std::uint32_t y = 0; y < image.height / 2u; ++y) {
-				auto a = image.pixels.begin() + y * stride;
-				auto b = image.pixels.begin() + (image.height - 1u - y) * stride;
-				std::swap_ranges(a, a + stride, b);
-			}
+			flipTextureRows(image);
 			written = writePngImage(target, image, &error);
 		}
 		else if (!texture.sourcePath.empty() && lowerText(fs::path(texture.sourcePath).extension().string()) == ".png") {
@@ -742,6 +775,7 @@ static bool readStaticParticleSourceImpl(const fs::path& manifestPath, StaticPar
 		if (sourcePath.empty()) { texture.loaded = false; texture.valid = false; report.warnings.push_back("Texture fallback active; file missing: " + texture.relativePath); continue; }
 		ImageRGBA8 image; std::string imageError;
 		if (!loadPngImage(sourcePath, image, &imageError, true)) { texture.loaded = false; texture.valid = false; report.warnings.push_back("Texture fallback active: " + imageError); continue; }
+		if (texture.usage == TextureUsage::Emissive) texture.renderingDeferred = false;
 		texture.width = image.width; texture.height = image.height; texture.channels = 4u; texture.pixels = std::move(image.pixels); texture.loaded = true; texture.valid = true; texture.sourcePath = sourcePath.string();
 	}
 	imported.refreshDerivedData(); std::vector<std::string> validation;
@@ -902,10 +936,20 @@ bool saveStaticParticleBundle(const StaticParticleAsset& source, const fs::path&
 	report.phase = "writing OBJ"; if (!writeStaticParticleObj(asset, obj, "../materials/" + safeName + ".mtl", &writeError)) { report.errors.push_back(writeError); fs::remove_all(temporary, error); return false; } report.filesWritten.push_back(obj);
 	report.phase = "writing MTL"; if (!writeStaticParticleMtl(asset, mtl, &writeError)) { report.errors.push_back(writeError); fs::remove_all(temporary, error); return false; } report.filesWritten.push_back(mtl);
 	report.phase = "writing/copying textures";
+	// MTL imports and VSPA manifests can have distinct IDs for the same file.
+	// A committed edit clears sourcePath. Never replace it with an older alias.
+	std::set<std::string> painted;
 	for (TextureResource& texture : asset.textures) {
 		const fs::path destinationTexture = temporary / "textures" / fs::path(texture.relativePath).filename(); texture.relativePath = "textures/" + destinationTexture.filename().generic_string();
 		if (texture.id == guideId) continue;
-		const fs::path sourceTexture = textureSourcePath(texture, fs::path(source.source.assetRoot));
+		const auto fileKey = lowerText(destinationTexture.filename().string());
+		if (painted.count(fileKey)) continue;
+		const bool edited = texture.sourcePath.empty() && texture.type == TextureType::Texture2D &&
+			texture.loaded && texture.width && texture.height && texture.channels == 4u &&
+			texture.pixels.size() == static_cast<std::size_t>(texture.width) * texture.height * 4u;
+		if (edited) painted.insert(fileKey);
+		const fs::path sourceTexture = edited ? fs::path{} :
+			textureSourcePath(texture, fs::path(source.source.assetRoot));
 		if (!sourceTexture.empty()) {
 			// Preserve imported PNG bytes and their authored row orientation.
 			fs::copy_file(sourceTexture, destinationTexture, fs::copy_options::overwrite_existing, error);
@@ -913,11 +957,13 @@ bool saveStaticParticleBundle(const StaticParticleAsset& source, const fs::path&
 		}
 		else if (texture.width > 0u && texture.height > 0u && texture.pixels.size() == static_cast<std::size_t>(texture.width) * texture.height * 4u) {
 			ImageRGBA8 image{ texture.width, texture.height, texture.pixels };
+			flipTextureRows(image);
 			if (!writePngImage(destinationTexture, image, &writeError)) { report.errors.push_back(writeError); fs::remove_all(temporary, error); return false; }
 		}
 		else {
-			report.warnings.push_back("Missing texture replaced by white fallback: " + texture.relativePath);
-			ImageRGBA8 fallback = makeSolidImage(4u, 4u, 255u, 255u, 255u);
+			report.warnings.push_back("Missing texture replaced by fallback: " + texture.relativePath);
+			const auto value = texture.usage == TextureUsage::Emissive ? 0u : 255u;
+			ImageRGBA8 fallback = makeSolidImage(4u, 4u, value, value, value);
 			if (!writePngImage(destinationTexture, fallback, &writeError)) { report.errors.push_back(writeError); fs::remove_all(temporary, error); return false; }
 		}
 		report.filesWritten.push_back(destinationTexture);

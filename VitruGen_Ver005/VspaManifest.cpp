@@ -93,7 +93,7 @@ void addManifestTexture(StaticParticleAsset& asset, const std::string& id, const
 	resource.type = TextureType::Texture2D;
 	const fs::path resolved = resolveBundleFile(root, file, report, false);
 	resource.sourcePath = resolved.empty() ? file : resolved.string(); resource.valid = !resolved.empty();
-	resource.renderingDeferred = usage != TextureUsage::BaseColor && usage != TextureUsage::AlphaMask;
+	resource.renderingDeferred = usage != TextureUsage::BaseColor && usage != TextureUsage::AlphaMask && usage != TextureUsage::Emissive;
 	for (const TextureResource& existing : asset.textures) if (existing.id == resource.id) return;
 	asset.textures.push_back(std::move(resource));
 }
@@ -359,6 +359,19 @@ bool loadVspaManifest(const fs::path& manifestPath, StaticParticleAsset& output,
 		// Legacy mesh-only assets may have no collision metadata.
 		asset.collision.radius = static_cast<float>(number(radius, 0.5));
 	}
+	// Optional in both mesh-only and assembly manifests. Older bundles are spheres.
+	using Shape = CollisionProxy::Shape;
+	const auto* kind = member(anchor, "collision_shape");
+	const auto* scale = member(anchor, "collision_scale");
+	const auto name = upper(text(kind, kind ? "" : "SPHERE"));
+	asset.collision.shape = name == "SPHERE" ? Shape::Sphere :
+		name == "ELLIPSOID" ? Shape::Ellipsoid : name == "CAPSULE" ? Shape::Capsule : Shape::Count;
+	asset.collision.scale = { 1.f, 1.f, 1.f };
+	if ((scale && !strictVec3(scale, asset.collision.scale)) || !asset.collision.validScale() ||
+		((kind || scale) && (!strictFloat(radius, asset.collision.radius) || asset.collision.radius <= 0.f))) {
+		report.errors.push_back("Invalid particle_anchor collision shape, scale or radius.");
+		return false;
+	}
 	asset.anchor.collision = asset.collision;
 	const JsonValue* volumetric =
 		parsed.value.find("volumetric_source");
@@ -485,6 +498,10 @@ bool loadVspaManifest(const fs::path& manifestPath, StaticParticleAsset& output,
 
 bool writeVspaManifest(const fs::path& manifestPath, const StaticParticleAsset& asset, VspaSaveReport& report) {
 	report = VspaSaveReport{}; report.manifestPath = manifestPath; report.assetRoot = manifestPath.parent_path();
+	if (!std::isfinite(asset.collision.radius) || asset.collision.radius <= 0.f) {
+		report.errors.push_back("Cannot save an invalid collision radius.");
+		return false;
+	}
 	if (asset.schemaVersion < 1u || asset.schemaVersion > kStaticParticleSchemaVersion ||
 		!asset.validateSubLinks(&report.errors, false)) return false;
 	const std::uint32_t version = asset.subLinks.empty() ? asset.schemaVersion : kStaticParticleSchemaVersion;
@@ -506,7 +523,10 @@ bool writeVspaManifest(const fs::path& manifestPath, const StaticParticleAsset& 
 		item["custom_texture_ids"] = std::move(custom); item["base_color_texture_id"] = JsonValue(material.baseColorTextureId); item["alpha_texture_id"] = JsonValue(material.alphaTextureId); item["height_texture_id"] = JsonValue(material.heightTextureId); item["normal_texture_id"] = JsonValue(material.normalTextureId); item["metallic_roughness_texture_id"] = JsonValue(material.metallicRoughnessTextureId); item["occlusion_texture_id"] = JsonValue(material.occlusionTextureId); item["emissive_texture_id"] = JsonValue(material.emissiveTextureId); item["cast_shadows"] = JsonValue(material.castShadows); item["receive_shadows"] = JsonValue(material.receiveShadows); item["ray_tracing_visible"] = JsonValue(material.rayTracingVisible); materials.push(std::move(item)); } root["materials"] = materials;
 	JsonValue textures = JsonValue::array(), environments = JsonValue::array(); for (const TextureResource& texture : asset.textures) { JsonValue item = JsonValue::object(); item["id"] = JsonValue(texture.id); item["file"] = JsonValue(fs::path(texture.relativePath).generic_string()); item["type"] = JsonValue(texture.type == TextureType::Cubemap ? "CUBEMAP" : "TEXTURE_2D"); item["usage"] = JsonValue(textureUsageName(texture.usage)); item["color_space"] = JsonValue(texture.colorSpace == TextureColorSpace::SRGB ? "SRGB" : "LINEAR"); item["rendering_support"] = JsonValue(texture.renderingDeferred ? "DEFERRED" : "ACTIVE"); if (texture.type == TextureType::Cubemap) environments.push(item); else textures.push(item); } root["textures"] = textures; root["environment_maps"] = environments;
 	JsonValue targets = JsonValue::array(); for (const SurfaceTarget& target : asset.surfaceTargets) { JsonValue item = JsonValue::object(); item["name"] = JsonValue(target.name); item["face_index"] = JsonValue(static_cast<double>(target.faceIndex)); JsonValue points = JsonValue::array(); for (const Vec2& point : target.normalizedPolygon) { JsonValue pair = JsonValue::array(); pair.push(JsonValue(point.x)); pair.push(JsonValue(point.y)); points.push(std::move(pair)); } item["normalized_points"] = points; targets.push(std::move(item)); } root["surface_targets"] = targets;
-	JsonValue anchor = JsonValue::object(); anchor["particle_index"] = JsonValue(static_cast<double>(asset.anchor.particleIndex)); anchor["pivot_mode"] = JsonValue(pivotName(asset.anchor.pivotMode)); anchor["fit_mode"] = JsonValue(fitName(asset.anchor.fitMode)); anchor["translation"] = vec3(asset.anchor.translation); anchor["rotation_degrees"] = vec3(asset.anchor.rotationDegrees); anchor["scale"] = vec3(asset.anchor.scale); anchor["collision_radius"] = JsonValue(asset.collision.radius); root["particle_anchor"] = anchor;
+	JsonValue anchor = JsonValue::object(); anchor["particle_index"] = JsonValue(static_cast<double>(asset.anchor.particleIndex)); anchor["pivot_mode"] = JsonValue(pivotName(asset.anchor.pivotMode)); anchor["fit_mode"] = JsonValue(fitName(asset.anchor.fitMode)); anchor["translation"] = vec3(asset.anchor.translation); anchor["rotation_degrees"] = vec3(asset.anchor.rotationDegrees); anchor["scale"] = vec3(asset.anchor.scale); anchor["collision_radius"] = JsonValue(asset.collision.radius);
+	anchor["collision_shape"] = JsonValue(asset.collision.shapeName());
+	anchor["collision_scale"] = vec3(asset.collision.scale);
+	root["particle_anchor"] = anchor;
 	JsonValue source = JsonValue::object(); source["kind"] = JsonValue(asset.source.kind); source["original_file"] = JsonValue(fs::path(asset.source.originalFile).filename().generic_string()); source["license_note"] = JsonValue(asset.source.licenseNote); source["source_units"] = JsonValue(asset.source.sourceUnits); source["source_up_axis"] = JsonValue(asset.source.sourceUpAxis); root["source"] = source;
 	JsonValue workspace = JsonValue::object(); workspace["file"] = JsonValue("SINGLE_PARTICLE_DATA/p0.obj"); workspace["canonical_asset_file"] = JsonValue(false); root["workspace_register"] = workspace;
 	JsonValue compatibility = JsonValue::object(); compatibility["minimum_vitrugen_version"] = JsonValue(version == 2u ? "0.0.5" : "0.0.4"); compatibility["asset_revision"] = JsonValue(static_cast<double>(asset.assetRevision)); root["compatibility"] = compatibility;

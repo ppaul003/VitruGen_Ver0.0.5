@@ -102,12 +102,14 @@ struct SubMesh {
 };
 
 struct CollisionProxy {
-	enum class Shape { Sphere = 0, Box, Capsule, Cone };
+	enum class Shape { Sphere = 0, Ellipsoid, Capsule, Count };
 	Shape shape = Shape::Sphere;
 	Vec3 center{};
-	Vec3 halfExtents{ 0.5f, 0.5f, 0.5f };
+	// Ratios relative to the mesh fitting radius. Capsules use (cap, 1, cap).
+	Vec3 scale{ 1.f, 1.f, 1.f };
+	bool validScale() const;
+	const char* shapeName() const;
 	float radius = 0.5f;
-	float height = 1.0f;
 };
 
 struct ParticleAnchor {

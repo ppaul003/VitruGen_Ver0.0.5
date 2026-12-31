@@ -1282,7 +1282,13 @@ void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentatio
 
 	if (explicitLayout == SubLayout::TextureMapCompact) {
 		drawDivider(y0 + 105.0f);
-		float y = y0 + 145.0f;
+		float y = y0 + 136.0f;
+		float required = 0.f;
+		for (const auto& section : presentation.sections) {
+			required += 68.f;
+			for (const auto& row : section.rows) required += row.subordinate ? 24.f : 34.f;
+		}
+		const float spacing = std::clamp((panelHeight - 245.f) / std::max(1.f, required), .55f, 1.f);
 		const float infoX = labelX + 28.0f;
 		for (const WorkspacePanelSection& section :
 			presentation.sections) {
@@ -1290,7 +1296,7 @@ void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentatio
 			glColor4f(0.85f, 0.95f, 1.0f, alpha);
 			drawText2D(sectionX, y, section.heading.c_str(),
 				GLUT_BITMAP_HELVETICA_18);
-			y += 40.0f;
+			y += 40.0f * spacing;
 			for (const WorkspacePanelRow& row : section.rows) {
 				if (y >= y1 - 126.0f) break;
 				const float x = row.subordinate ? infoX : labelX;
@@ -1316,10 +1322,10 @@ void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentatio
 					row.subordinate
 					? GLUT_BITMAP_HELVETICA_12
 					: GLUT_BITMAP_HELVETICA_18);
-				y += row.subordinate ? 24.0f : 34.0f;
+				y += (row.subordinate ? 24.0f : 34.0f) * spacing;
 			}
 			drawDivider(y + 4.0f);
-			y += 28.0f;
+			y += 28.0f * spacing;
 		}
 		drawDivider(y1 - 92.0f);
 		glColor4f(0.75f, 0.75f, 0.75f, alpha);
@@ -1727,7 +1733,8 @@ void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentatio
 	// =========================================================
 	// GOLD SUB-LAYER 0 — COLLISION SETUP
 	// =========================================================
-	drawDivider(y0 + 105.0f);
+	const float spacing = std::clamp((panelHeight - 105.f) / 716.f, .58f, 1.f);
+	drawDivider(y0 + 105.0f * spacing);
 
 	// =========================================================
 	// SECTION 0 — Particle Object
@@ -1736,17 +1743,17 @@ void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentatio
 
 	drawText2D(
 		sectionX,
-		y0 + 145.0f,
+		y0 + 145.0f * spacing,
 		presentation.sections[0].heading.c_str(),
 		GLUT_BITMAP_HELVETICA_18
 	);
 
 	drawSubRow(
-		y0 + 185.0f,
+		y0 + 185.0f * spacing,
 		presentation.sections[0].rows[0]
 	);
 
-	drawDivider(y0 + 225.0f);
+	drawDivider(y0 + 225.0f * spacing);
 
 	// =========================================================
 	// SECTION 1 — Collision Proxy
@@ -1755,84 +1762,34 @@ void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentatio
 
 	drawText2D(
 		sectionX,
-		y0 + 265.0f,
+		y0 + 265.0f * spacing,
 		presentation.sections[1].heading.c_str(),
 		GLUT_BITMAP_HELVETICA_18
 	);
 
-	drawSubRow(
-		y0 + 307.0f,
-		presentation.sections[1].rows[0]
-	);
-
-	const bool sphereAvailable =
-		presentation.sections[1].rows[0].value == "SPHERE";
-
-	if (sphereAvailable) {
-
-		glColor4f(0.45f, 1.0f, 0.65f, alpha);
-
-		drawText2D(
-			sectionX,
-			y0 + 347.0f,
-			"SPHERE COLLISION PROXY AVAILABLE",
-			GLUT_BITMAP_HELVETICA_12
-		);
+	const auto& proxy = presentation.sections[1];
+	float y = y0 + 305.f * spacing;
+	for (const auto& row : proxy.rows) {
+		drawSubRow(y, row);
+		if (row.sliderFraction >= 0.f) {
+			const float end = x1 - 54.f, start = end - 165.f;
+			const float value = start + row.sliderFraction * (end - start);
+			glColor4f(.22f, .29f, .34f, alpha);
+			glRectf(start, y - 9.f, end, y - 5.f);
+			glColor4f(.35f, .84f, row.selected ? .56f : .98f, alpha);
+			glRectf(start, y - 9.f, value, y - 5.f);
+			glRectf(value - 2.f, y - 14.f, value + 2.f, y);
+		}
+		y += 36.f * spacing;
 	}
-	else {
-
-		glColor4f(0.72f, 0.78f, 0.82f, alpha);
-
-		drawText2D(
-			sectionX,
-			y0 + 347.0f,
-			"SELECTED COLLISION PROXY RESERVED",
-			GLUT_BITMAP_HELVETICA_12
-		);
-	}
-
-	drawDivider(y0 + 385.0f);
-
-	// =========================================================
-	// SECTION 2 — Static Particle Asset
-	// =========================================================
-	glColor4f(0.85f, 0.95f, 1.0f, alpha);
-
-	drawText2D(
-		sectionX,
-		y0 + 425.0f,
-		presentation.sections[2].heading.c_str(),
-		GLUT_BITMAP_HELVETICA_18
-	);
-
-	drawSubRow(
-		y0 + 467.0f,
-		presentation.sections[2].rows[0]
-	);
-
-	drawSubRow(
-		y0 + 509.0f,
-		presentation.sections[2].rows[1]
-	);
-
-	drawDivider(y0 + 544.0f);
-
-	// =========================================================
-	// SECTION 3 — Next Sub-Layer
-	// =========================================================
-	glColor4f(0.85f, 0.95f, 1.0f, alpha);
-
-	drawText2D(
-		sectionX,
-		y0 + 584.0f,
-		presentation.sections[3].heading.c_str(),
-		GLUT_BITMAP_HELVETICA_18
-	);
-
-	drawSubRow(
-		y0 + 626.0f,
-		presentation.sections[3].rows[0]
-	);
+	if (!proxy.notes.empty()) drawNote(y, proxy.notes.front());
+	drawDivider(y + 22.f * spacing);
+	drawExplicitTitle(y + 56.f * spacing, presentation.sections[2]);
+	drawSubRow(y + 95.f * spacing, presentation.sections[2].rows[0]);
+	drawSubRow(y + 131.f * spacing, presentation.sections[2].rows[1]);
+	drawDivider(y + 159.f * spacing);
+	drawExplicitTitle(y + 193.f * spacing, presentation.sections[3]);
+	drawSubRow(y + 231.f * spacing, presentation.sections[3].rows[0]);
 
 	drawDivider(y1 - 92.0f);
 	glColor4f(0.75f, 0.75f, 0.75f, alpha);

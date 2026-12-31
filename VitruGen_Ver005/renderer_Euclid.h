@@ -129,6 +129,7 @@ public:
 	struct ParticleMeshTexture {
 		std::string id;
 		GLuint handle = 0;
+		float du = 0.f, dv = 0.f;
 	};
 
 	// Each mesh owns its GL objects. Create and release it on the GL thread.
@@ -268,6 +269,7 @@ public:
 	// ----------------------------
 	// SINGLE_PARTICLE WORKSPACE
 	// ----------------------------
+	void drawLocalCollisionShape(const ParticleShape3D& shape, float radius);
 	void displayParticleWorkspace(
 		float thetaRad,
 		float phiRad,
@@ -288,7 +290,8 @@ public:
 		const SubLinkMeshPreview* attachments = nullptr,
 		size_t attachmentCount = 0,
 		const SubLinkEmitterPreview* emitters = nullptr,
-		size_t emitterCount = 0
+		size_t emitterCount = 0,
+		const ParticleShape3D& shape = ParticleShape3D{}
 	);
 
 	// Displays the currently loaded StaticParticleAsset inside the
@@ -667,6 +670,7 @@ private:
 	GLint m_meshUseEmissiveLocation = -1;
 	GLint m_meshEmissiveFactorLocation = -1;
 	GLint m_meshEmissiveIntensityLocation = -1;
+	GLint m_meshEmissiveTexelLocation = -1;
 
 	ParticleMesh m_particleMesh;
 	std::vector<glm::vec2> m_textureMapPreviewScreenVertices;

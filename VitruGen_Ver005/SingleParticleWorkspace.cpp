@@ -13,6 +13,7 @@
 #include "kernel.h"
 #include "marchingCubes.h"
 #include "particleSystem.h"
+#include "particleRotation.cuh"
 #include "renderer_Euclid.h"
 #include "ProjectAssetRepository.h"
 
@@ -20,6 +21,15 @@ using namespace std;
 using namespace glm;
 
 namespace {
+	ParticleShape3D runtimeShape(const vitru::CollisionProxy& proxy) {
+		using Shape = vitru::CollisionProxy::Shape;
+		ParticleShape3D out;
+		out.kind = proxy.shape == Shape::Capsule ? CollisionKind3D::Capsule :
+			proxy.shape == Shape::Ellipsoid ? CollisionKind3D::Ellipsoid : CollisionKind3D::Sphere;
+		out.scale = make_float3(proxy.scale.x, proxy.scale.y, proxy.scale.z);
+		return out;
+	}
+
 	template <typename Enum>
 	Enum cycleEnum(Enum current, int count, int direction) {
 		if (count <= 0 || direction == 0) return current;
@@ -238,9 +248,39 @@ vitru::SubLinkDefinition SingleParticleWorkspace::subLinkDefinition(int index) c
 	return link;
 }
 
+void SingleParticleWorkspace::storeProxy(vitru::StaticParticleAsset& asset) const {
+	asset.collision.shape = m_proxy.shape;
+	asset.collision.scale = m_proxy.scale;
+	asset.collision.radius = m_particleRadius;
+	asset.anchor.collision = asset.collision;
+}
+
+void SingleParticleWorkspace::restoreProxy(const vitru::CollisionProxy& proxy, bool assembly) {
+	m_proxy = proxy;
+	// Old mesh-only files may carry a model-space radius (often 0.5).
+	if (assembly || (proxy.radius >= kParticleRadiusMin && proxy.radius <= kParticleRadiusMax))
+		m_particleRadius = proxy.radius;
+	if (m_subLayer == SubLayer::Reference) m_activePanelItem = 0;
+	if (m_anchorPlaced) {
+		placeAnchor();
+		if (m_services) syncParticleRendering(*m_services);
+	}
+}
+
+void SingleParticleWorkspace::chooseCollisionShape(CollisionShape shape) {
+	if (shape != m_proxy.shape) {
+		m_proxy.shape = shape;
+		m_proxy.scale = shape == CollisionShape::Capsule ? vitru::Vec3{ .5f, 1.f, .5f } :
+			shape == CollisionShape::Ellipsoid ? vitru::Vec3{ .8f, 1.f, .65f } : vitru::Vec3{ 1.f, 1.f, 1.f };
+	}
+	m_activePanelItem = 0;
+	if (m_particleSystem) m_particleSystem->setParticleShape(0, runtimeShape(m_proxy));
+}
+
 bool SingleParticleWorkspace::captureSubLinkAssembly(vitru::StaticParticleAsset& asset) const {
 	// Do not turn an untouched legacy base into an assembly simply because the
 	// editor's first placeholder slot is enabled by default.
+	storeProxy(asset);
 	if (!m_subLinkAuthoringStarted) return true;
 	std::vector<vitru::SubLinkDefinition> links;
 	for (int i = 0; i < kSubLinkSlotCount; ++i) {
@@ -251,16 +291,16 @@ bool SingleParticleWorkspace::captureSubLinkAssembly(vitru::StaticParticleAsset&
 	}
 	asset.subLinks = std::move(links);
 	asset.schemaVersion = vitru::kStaticParticleSchemaVersion;
-	asset.collision.radius = m_particleRadius;
-	asset.anchor.collision = asset.collision;
 	asset.anchor.fitMode = m_meshBoundMode == MeshBoundMode::Fill
 		? vitru::ParticleFitMode::Fill : vitru::ParticleFitMode::CollisionSafe;
 	return asset.validateSubLinks();
 }
 
 bool SingleParticleWorkspace::restoreSubLinkAssembly(const vitru::StaticParticleAsset& asset) {
+	if (!asset.collision.validScale()) return false;
 	if (asset.schemaVersion == 1u && asset.subLinks.empty()) {
 		resetSubLinkSlots();
+		restoreProxy(asset.collision, false);
 		return true;
 	}
 	if (!asset.validateSubLinks() || !m_renderer || !std::isfinite(asset.collision.radius) ||
@@ -301,14 +341,9 @@ bool SingleParticleWorkspace::restoreSubLinkAssembly(const vitru::StaticParticle
 		m_selectedSubLink = i;
 		break;
 	}
-	// A single restored sphere remains authoritative for all attachment meshes.
-	m_particleRadius = asset.collision.radius;
 	m_meshBoundMode = asset.anchor.fitMode == vitru::ParticleFitMode::Fill
 		? MeshBoundMode::Fill : MeshBoundMode::Default;
-	if (m_anchorPlaced) {
-		placeAnchor();
-		if (m_services) syncParticleRendering(*m_services);
-	}
+	restoreProxy(asset.collision, true);
 	return true;
 }
 
@@ -432,6 +467,7 @@ void SingleParticleWorkspace::activateLoadedStaticParticleBase(
 	bool editableVolumeRestored) {
 	resetComparison();
 	resetSubLinkSlots();
+	m_proxy = {};
 	m_authoringSource = AuthoringSource::LoadedStaticMesh;
 	m_loadedStaticMeshHasEditableVolume = editableVolumeRestored;
 	m_nativeBaseEdited = false;
@@ -613,7 +649,8 @@ void SingleParticleWorkspace::render(
 		m_particleRenderMode == ParticleRenderMode::Mesh;
 	const bool fillBounds = m_meshBoundMode == MeshBoundMode::Fill;
 	const bool wireframe = m_displayMode == DisplayMode::Wireframe;
-	const bool showCollision = m_displayMode == DisplayMode::RenderAndCollision;
+	const bool showCollision = m_displayMode == DisplayMode::RenderAndCollision ||
+		(m_subLayer == SubLayer::Reference && m_subLayerPanelOpen && m_selectedParticle);
 	const bool showCage = (m_subLayer == SubLayer::ShapeEdit ||
 		m_subLayer == SubLayer::SubLinkEdit) && m_renderCageVisible;
 
@@ -685,7 +722,7 @@ void SingleParticleWorkspace::render(
 		showCage,
 		showJoint ? &selectedSlot.jointOffset : nullptr,
 		showMeshCenter ? &posedOffset : nullptr,
-		attachments.data(), attachmentCount, emitters.data(), emitterCount);
+		attachments.data(), attachmentCount, emitters.data(), emitterCount, runtimeShape(m_proxy));
 }
 
 bool SingleParticleWorkspace::handleInput(
@@ -1214,6 +1251,7 @@ void SingleParticleWorkspace::placeAnchor() {
 	m_particleSystem->setParticle(ParticleSystem::POSITION, 0, position);
 	m_particleSystem->setParticle(ParticleSystem::VELOCITY, 0, velocity);
 	m_particleSystem->setParticle(ParticleSystem::ACCELERATION, 0, acceleration);
+	m_particleSystem->setParticleShape(0, runtimeShape(m_proxy));
 	m_particleRadii[0] = m_particleRadius;
 	m_anchorPlaced = true;
 }
@@ -1300,7 +1338,8 @@ void SingleParticleWorkspace::toggleSubLayerPanel() {
 }
 
 int SingleParticleWorkspace::activePanelItemCount() const {
-	if (m_subLayer == SubLayer::Reference) return 4;
+	if (m_subLayer == SubLayer::Reference)
+		return 5 + (m_proxy.shape == CollisionShape::Ellipsoid ? 3 : m_proxy.shape == CollisionShape::Capsule ? 1 : 0);
 	if (m_subLayer == SubLayer::ShapeEdit) return 7;
 	if (m_subLayer == SubLayer::SubLinkEdit) {
 		if (m_subLinkNode == SubLinkNode::ConfigureJoint)
@@ -1323,9 +1362,24 @@ void SingleParticleWorkspace::adjustSubLayerPanelItem(
 	int direction,
 	WorkspaceServices& services) {
 	if (m_subLayer == SubLayer::Reference) {
-		if (m_activePanelItem == 0)
-			m_collisionShape = cycleEnum(m_collisionShape,
-				static_cast<int>(CollisionShape::Count), direction);
+		if (m_activePanelItem == 0) {
+			chooseCollisionShape(cycleEnum(m_proxy.shape, static_cast<int>(CollisionShape::Count), direction));
+		}
+		else if (m_activePanelItem == 1) {
+			m_particleRadius = std::clamp(m_particleRadius + direction * kParticleRadiusStep,
+				kParticleRadiusMin, kParticleRadiusMax);
+			if (m_anchorPlaced) {
+				placeAnchor();
+				syncParticleRendering(services);
+			}
+		}
+		else if (m_activePanelItem < activePanelItemCount() - 3) {
+			auto& a = m_proxy.scale;
+			float& v = m_activePanelItem == 2 ? a.x : m_activePanelItem == 3 ? a.y : a.z;
+			v = std::clamp(v + .05f * direction, .25f, 1.f);
+			if (m_proxy.shape == CollisionShape::Capsule) a.z = a.x;
+			if (m_particleSystem) m_particleSystem->setParticleShape(0, runtimeShape(m_proxy));
+		}
 		return;
 	}
 	if (m_subLayer == SubLayer::ShapeEdit) {
@@ -1433,11 +1487,12 @@ void SingleParticleWorkspace::adjustSubLayerPanelItem(
 void SingleParticleWorkspace::activateSubLayerPanelItem(
 	WorkspaceServices& services) {
 	if (m_subLayer == SubLayer::Reference) {
-		if (m_activePanelItem == 1)
+		const int action = m_activePanelItem - (activePanelItemCount() - 3);
+		if (action == 0)
 			m_pendingHostRequest = HostRequest::LoadStaticParticle;
-		else if (m_activePanelItem == 2)
+		else if (action == 1)
 			m_pendingHostRequest = HostRequest::SaveStaticParticleAs;
-		else if (m_activePanelItem == 3) {
+		else if (action == 2) {
 			m_subLayer = SubLayer::ShapeEdit;
 			m_subLayerPanelOpen = true;
 			m_activePanelItem = 0;
@@ -1674,7 +1729,7 @@ bool SingleParticleWorkspace::canSetSubLinkEmitterType(SubLinkEmitterType type) 
 	const auto& slot = m_subLinkSlots[m_selectedSubLink];
 	if (!slot.enabled || !slot.emitters[slot.selectedEmitter].enabled ||
 		type >= SubLinkEmitterType::Count) return false;
-	if (type == SubLinkEmitterType::None || type == SubLinkEmitterType::FX) return true;
+	if (type != SubLinkEmitterType::Spawn) return true;
 	for (int i = 0; i < kSubLinkEmitterCount; ++i)
 		if (i != slot.selectedEmitter && slot.emitters[i].enabled && slot.emitters[i].type == type)
 			return false;
@@ -1779,12 +1834,11 @@ void SingleParticleWorkspace::activateSubLinkNode3Item(int item, WorkspaceServic
 		m_subLayerPanelOpen = true;
 		break;
 	case 1: {
-		int spawnCount = 0, thrusterCount = 0;
+		int spawnCount = 0;
 		for (const auto& emitter : slot.emitters) if (emitter.enabled) {
 			spawnCount += emitter.type == SubLinkEmitterType::Spawn;
-			thrusterCount += emitter.type == SubLinkEmitterType::Thruster;
 		}
-		bool valid = spawnCount <= 1 && thrusterCount <= 1;
+		bool valid = spawnCount <= 1;
 		if (slot.jointType == SubLinkJointType::Revolute)
 			for (const auto& limit : slot.axisLimits)
 				valid = valid && limit.minDeg >= -180 && limit.minDeg <= 0 && limit.maxDeg >= 0 && limit.maxDeg <= 180;
@@ -1848,9 +1902,7 @@ bool SingleParticleWorkspace::prepareSubLinkPreviewBase(WorkspaceServices& servi
 		if (!exportWorkingVolumeToHost(base.volumetricSource.samples)) return false;
 	}
 	else return false;
-	base.collision.shape = vitru::CollisionProxy::Shape::Sphere;
-	base.collision.radius = m_particleRadius;
-	base.anchor.collision = base.collision;
+	storeProxy(base);
 	base.subLinks.clear(); // The working slots, not a previous save, are authoritative.
 	base.schemaVersion = 1;
 	base.refreshDerivedData();
@@ -2327,13 +2379,10 @@ WorkspaceMenuPresentation SingleParticleWorkspace::buildMenu() const {
 			: "* Arm particle selection", MenuPrimary);
 		divider();
 		add("Collision Proxy:", 0, false);
-		static const char* collision[] = {
-			"Sphere", "Block", "Capsule", "Cone", "Deformable Sphere"
-		};
-		for (int i = 0; i < 5; ++i) {
-			const bool active = static_cast<int>(m_collisionShape) == i;
-			std::string label = selected(collision[i], active);
-			label += i == 0 ? " { OPERATIONAL }" : " { RESERVED }";
+		for (int i = 0; i < static_cast<int>(CollisionShape::Count); ++i) {
+			vitru::CollisionProxy option;
+			option.shape = static_cast<CollisionShape>(i);
+			const auto label = selected(option.shapeName(), m_proxy.shape == option.shape);
 			add(label, MenuCollisionBase + i);
 		}
 		divider();
@@ -2722,9 +2771,9 @@ bool SingleParticleWorkspace::handleMenuCommand(
 		m_pendingHostRequest = HostRequest::SaveStaticParticleAs;
 	else if (command == MenuExportObj && m_subLayer == SubLayer::MarchingCubes)
 		m_pendingHostRequest = HostRequest::ExportObj;
-	else if (command >= MenuCollisionBase && command < MenuCollisionBase + 5 &&
+	else if (command >= MenuCollisionBase && command < MenuCollisionBase + static_cast<int>(CollisionShape::Count) &&
 		m_subLayer == SubLayer::Reference)
-		m_collisionShape = static_cast<CollisionShape>(command - MenuCollisionBase);
+		chooseCollisionShape(static_cast<CollisionShape>(command - MenuCollisionBase));
 	else if (command >= MenuRenderSourceBase && command < MenuRenderSourceBase + 2 &&
 		m_subLayer == SubLayer::ShapeEdit)
 		m_particleRenderMode = static_cast<ParticleRenderMode>(command - MenuRenderSourceBase);
@@ -3255,17 +3304,44 @@ void SingleParticleWorkspace::appendReferencePanel(WorkspacePresentation& p) con
 	collision.heading = "Collision Proxy:";
 	collision.rows.push_back(makeRow("[1]: COLLISION SHAPE", collisionShapeName(),
 		m_activePanelItem == 0));
+	const auto slider = [&](const char* label, float value, float low, float high, bool ratio) {
+		const int index = static_cast<int>(collision.rows.size());
+		char text[32]{};
+		std::snprintf(text, sizeof(text), ratio ? "%.2fx" : "%.4f", value);
+		auto row = makeRow("[" + std::to_string(index + 1) + "]: " + label, text, m_activePanelItem == index);
+		row.sliderFraction = std::clamp((value - low) / (high - low), 0.f, 1.f);
+		collision.rows.push_back(row);
+	};
+	slider("BASE RADIUS", m_particleRadius, kParticleRadiusMin, kParticleRadiusMax, false);
+	const auto& scale = m_proxy.scale;
+	if (m_proxy.shape == CollisionShape::Ellipsoid) {
+		slider("WIDTH X", scale.x, .25f, 1.f, true);
+		slider("HEIGHT Y", scale.y, .25f, 1.f, true);
+		slider("DEPTH Z", scale.z, .25f, 1.f, true);
+	}
+	else if (m_proxy.shape == CollisionShape::Capsule)
+		slider("WIDTH X/Z", scale.x, .25f, 1.f, true);
+	const auto a = vgrotation::axes(runtimeShape(m_proxy), m_particleRadius);
+	char dimensions[96]{};
+	std::snprintf(dimensions, sizeof(dimensions), "SIZE XYZ   %.4f x %.4f x %.4f    |    BASE RADIUS ALSO SCALES MESH",
+		2.f * a.x, 2.f * a.y, 2.f * a.z);
+	collision.notes.push_back(dimensions);
 	p.sections.push_back(collision);
 
+	const int start = activePanelItemCount() - 3;
+	const auto action = [&](int offset, const char* name) {
+		const int index = start + offset;
+		return makeRow("[" + std::to_string(index + 1) + "]: " + name, "", m_activePanelItem == index);
+	};
 	WorkspacePanelSection assets;
 	assets.heading = "Static Particle Asset:";
-	assets.rows.push_back(makeRow("[2]: LOAD STATIC PARTICLE", "", m_activePanelItem == 1));
-	assets.rows.push_back(makeRow("[3]: SAVE ACTIVE PARTICLE", "", m_activePanelItem == 2));
+	assets.rows.push_back(action(0, "LOAD STATIC PARTICLE"));
+	assets.rows.push_back(action(1, "SAVE ACTIVE PARTICLE"));
 	p.sections.push_back(assets);
 
 	WorkspacePanelSection next;
 	next.heading = "Next Sub-Layer:";
-	next.rows.push_back(makeRow("[4]: RENDERING SETUP", "", m_activePanelItem == 3));
+	next.rows.push_back(action(2, "RENDERING SETUP"));
 	p.sections.push_back(next);
 }
 
@@ -3319,7 +3395,10 @@ void SingleParticleWorkspace::appendSubLinkNode3Panel(WorkspacePresentation& p) 
 	if (m_subLinkEmitterPanel) {
 		const auto& emitter = slot.emitters[slot.selectedEmitter];
 		WorkspacePanelSection selection;
-		selection.heading = std::string("Emitter Configuration: ") + subLinkName(m_selectedSubLink);
+		const auto thrusters = std::count_if(slot.emitters.begin(), slot.emitters.end(),
+			[](const auto& e) { return e.enabled && e.type == SubLinkEmitterType::Thruster; });
+		selection.heading = std::string("Emitter Configuration: ") + subLinkName(m_selectedSubLink) +
+			"    |    THRUSTERS " + std::to_string(thrusters) + "/4";
 		selection.rows.push_back(row(0, "SELECT EMITTER", std::string(subLinkEmitterName(slot.selectedEmitter)) +
 			(emitter.enabled ? " [ENABLED]" : " [EMPTY]")));
 		selection.rows.push_back(row(1, "CREATE EMITTER"));
@@ -3864,13 +3943,7 @@ const char* SingleParticleWorkspace::subLayerName() const {
 }
 
 const char* SingleParticleWorkspace::collisionShapeName() const {
-	switch (m_collisionShape) {
-	case CollisionShape::Block: return "BLOCK";
-	case CollisionShape::Capsule: return "CAPSULE";
-	case CollisionShape::Cone: return "CONE";
-	case CollisionShape::DeformableSphere: return "DEFORMABLE SPHERE";
-	default: return "SPHERE";
-	}
+	return m_proxy.shapeName();
 }
 
 const char* SingleParticleWorkspace::volumePrimitiveName() const {
@@ -4223,7 +4296,7 @@ string SingleParticleWorkspace::buildRuntimeHelpLine() const {
 				const auto& slot = m_subLinkSlots[m_selectedSubLink];
 				if (m_activePanelItem >= 3 && m_activePanelItem <= 8 && !slot.emitters[slot.selectedEmitter].enabled)
 					return "CREATE SELECTED EMITTER FIRST    W/S: Select    Q: Joint configuration";
-				if (m_activePanelItem == 8) return "A/D: Type (one SPAWN and one THRUSTER per link)    Q: Back";
+				if (m_activePanelItem == 8) return "A/D: Type (4 slots, max 1 SPAWN, up to 4 THRUSTER)    Q: Back";
 				return "W/S: Select    A/D: Change    E: Activate    TAB: Hide    Q: Joint configuration";
 			}
 			if (m_activePanelItem < subLinkJointLimitRowCount())

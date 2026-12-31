@@ -401,6 +401,15 @@ bool LinkedParticlesWorkspace::assignNodeAsset(const vitru::StaticParticleAsset 
         node.radiusConfigured = true;
     }
 
+    // Seed a fresh node only. Replacements and saved VLPA overrides own their proxy.
+    if (!node.bundle && node.kind == CollisionKind3D::Sphere && node.scale.x == 1.f &&
+        node.scale.y == 1.f && node.scale.z == 1.f) {
+        using Shape = vitru::CollisionProxy::Shape;
+        node.kind = asset.collision.shape == Shape::Capsule ? CollisionKind3D::Capsule :
+            asset.collision.shape == Shape::Ellipsoid ? CollisionKind3D::Ellipsoid : CollisionKind3D::Sphere;
+        const auto& a = asset.collision.scale;
+        node.scale = make_float3(a.x, a.y, a.z);
+    }
     markDraft();
     node.bundle = move(bundle);
     visuals[selected] = move(model);
@@ -1103,67 +1112,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             proxy.position = make_float4(0, 0, 0, 1);
             if (node.renderCage) renderer.drawLinkedParticle(proxy, color, false, false, false, false, true);
 
-            if (show && shaped) {
-                glPushAttrib(GL_ALL_ATTRIB_BITS);
-                glUseProgram(0);
-                glDisable(GL_LIGHTING);
-                glDisable(GL_TEXTURE_2D);
-                glDisable(GL_DEPTH_TEST);
-                glColor3f(.15f, .95f, 1.f);
-                glLineWidth(1.4f);
-                const auto a = vgrotation::axes(shape, node.radius);
-                if (shape.kind == CollisionKind3D::Ellipsoid) {
-                    glScalef(a.x, a.y, a.z);
-                    glutWireSphere(1, 16, 12);
-                }
-                else {
-                    const float half = node.radius - a.x;
-
-                    for (int side : {-1, 1}) {
-                        glPushMatrix();
-                        glTranslatef(0, side * half, 0);
-
-                        for (int ring = 0; ring < 6; ring++) {
-                            const float lat = ring * 1.57079633f / 6;
-                            glBegin(GL_LINE_LOOP);
-
-                            for (int k = 0; k < 24; k++) {
-                                const float angle = k * 6.2831853f / 24;
-                                glVertex3f(
-                                    a.x * cos(lat) * cos(angle), 
-                                    side * a.x * sin(lat),
-                                    a.x * cos(lat) * sin(angle)
-                                );
-                            }
-                            glEnd();
-                        }
-
-                        for (int k = 0; k < 12; k++) {
-                            const float angle = k * 6.2831853f / 12;
-                            glBegin(GL_LINE_STRIP);
-
-                            for (int ring = 0; ring <= 6; ring++) {
-                                const float lat = ring * 1.57079633f / 6;
-                                glVertex3f(
-                                    a.x * cos(lat) * cos(angle), 
-                                    side * a.x * sin(lat),
-                                    a.x * cos(lat) * sin(angle)
-                                );
-                            }
-
-                            glEnd();
-                        }
-                        glPopMatrix();
-                    }
-
-                    for (int k = 0; k < 12; k++) {
-                        float angle = k * 6.2831853f / 12;
-                        float x = a.x * cos(angle), z = a.x * sin(angle);
-                        line({x, -half, z}, {x, half, z});
-                    }
-                }
-                glPopAttrib();
-            }
+            if (show && shaped) renderer.drawLocalCollisionShape(shape, node.radius);
             glPopMatrix();
         }
     }

@@ -75,14 +75,7 @@ public:
 		Count
 	};
 
-	enum class CollisionShape {
-		Sphere = 0,
-		Block,
-		Capsule,
-		Cone,
-		DeformableSphere,
-		Count
-	};
+	using CollisionShape = vitru::CollisionProxy::Shape;
 
 	enum class MeshBoundMode {
 		Default = 0,
@@ -691,7 +684,10 @@ private:
 	float m_particleRadius = kParticleRadiusDefault;
 
 	SubLayer m_subLayer = SubLayer::Reference;
-	CollisionShape m_collisionShape = CollisionShape::Sphere;
+	vitru::CollisionProxy m_proxy;
+	void chooseCollisionShape(CollisionShape shape);
+	void restoreProxy(const vitru::CollisionProxy& proxy, bool assembly);
+	void storeProxy(vitru::StaticParticleAsset& asset) const;
 	MeshBoundMode m_meshBoundMode = MeshBoundMode::Default;
 	DisplayMode m_displayMode = DisplayMode::Render;
 	bool m_renderCageVisible = true;

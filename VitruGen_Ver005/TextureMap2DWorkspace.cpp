@@ -895,7 +895,8 @@ namespace vitru {
         case TextureMapSubLayer::CycleSetup: return 3;
         case TextureMapSubLayer::BranchSetup: return 4;
         case TextureMapSubLayer::PixelEditor:
-            if (m_authoringMode == TextureMapAuthoringMode::Coloring) return 7;
+            if (m_authoringMode == TextureMapAuthoringMode::Coloring)
+                return m_selectedChannel == TextureMapChannel::EmissiveColor ? 8 : 7;
             return 5;
         case TextureMapSubLayer::CommitSave: return 5;
         default: return 0;
@@ -993,6 +994,16 @@ namespace vitru {
         }
 
         if (m_authoringMode == TextureMapAuthoringMode::Coloring &&
+            m_selectedChannel == TextureMapChannel::EmissiveColor && row == 5) {
+            const float next = std::clamp(m_session.emissiveIntensity + .25f * step, 0.f, 4.f);
+            if (next == m_session.emissiveIntensity) return false;
+            m_session.emissiveIntensity = next;
+            m_session.dirty = true;
+            ++m_session.revision;
+            return true;
+        }
+
+        if (m_authoringMode == TextureMapAuthoringMode::Coloring &&
             row >= 1 && row <= 4) {
             const std::size_t component = static_cast<std::size_t>(row - 1);
             const int value = static_cast<int>(m_session.paintColor[component]) + step;
@@ -1078,11 +1089,21 @@ namespace vitru {
 
         if (m_subLayer == TextureMapSubLayer::PixelEditor) {
             if (m_authoringMode == TextureMapAuthoringMode::Coloring) {
-                if (row == 5) {
+                // E picks a primary instantly. A/D still fine-tunes individual channels.
+                if (row >= 1 && row <= 3) {
+                    m_session.paintColor = { 0, 0, 0, 255 };
+                    m_session.paintColor[row - 1] = 255;
+                    return TextureMap2DWorkspaceAction::StateChanged;
+                }
+                if (row == 4) {
+                    m_session.paintColor[3] = m_session.paintColor[3] ? 0 : 255;
+                    return TextureMap2DWorkspaceAction::StateChanged;
+                }
+                if (row == runtimeRowCount() - 2) {
                     m_subLayer = TextureMapSubLayer::CommitSave;
                     return TextureMap2DWorkspaceAction::StateChanged;
                 }
-                if (row == 6) {
+                if (row == runtimeRowCount() - 1) {
                     abandonWorkingPass();
                     m_subLayer = TextureMapSubLayer::BranchSetup;
                     return TextureMap2DWorkspaceAction::StateChanged;
@@ -1313,9 +1334,11 @@ namespace vitru {
         const int row = static_cast<int>(m_session.selectedFace / 3u);
         const int halfThickness = panelLine ? (m_session.lineThickness - 1) / 2 : 0;
         const int extraThickness = panelLine ? m_session.lineThickness / 2 : 0;
-        const std::array<std::uint8_t, 4> color = panelLine
+        std::array<std::uint8_t, 4> color = panelLine
             ? lineColorPresets()[m_session.lineColorPreset].rgba
             : m_session.paintColor;
+        if (!panelLine && m_selectedChannel == TextureMapChannel::EmissiveColor && !color[3])
+            color = { 0, 0, 0, 0 };
         bool changed = false;
 
         for (int oy = -halfThickness; oy <= extraThickness; oy++) {
@@ -1325,26 +1348,17 @@ namespace vitru {
                     expanded.x >= divisions || expanded.y >= divisions ||
                     !cellInsideSelectedSurfaceTarget(expanded)) continue;
 
-                const float localX0 = static_cast<float>(expanded.x) /
-                    static_cast<float>(divisions);
-                const float localX1 = static_cast<float>(expanded.x + 1) /
-                    static_cast<float>(divisions);
-                const float localY0 = static_cast<float>(expanded.y) /
-                    static_cast<float>(divisions);
-                const float localY1 = static_cast<float>(expanded.y + 1) /
-                    static_cast<float>(divisions);
-                const int pixelX0 = static_cast<int>(std::floor(
-                    (static_cast<float>(column) + localX0) / 3.0f *
-                    static_cast<float>(m_session.workingImage.width)));
-                const int pixelX1 = static_cast<int>(std::ceil(
-                    (static_cast<float>(column) + localX1) / 3.0f *
-                    static_cast<float>(m_session.workingImage.width))) - 1;
-                const int pixelY0 = static_cast<int>(std::floor(
-                    (static_cast<float>(row) + localY0) / 2.0f *
-                    static_cast<float>(m_session.workingImage.height)));
-                const int pixelY1 = static_cast<int>(std::ceil(
-                    (static_cast<float>(row) + localY1) / 2.0f *
-                    static_cast<float>(m_session.workingImage.height))) - 1;
+                // Shared rounded boundaries avoid overwriting adjacent visor cells in
+                // the 3 x 2 atlas, including widths that do not divide evenly by 3.
+                const auto edge = [divisions](int face, int i, int tiles, std::uint32_t size) {
+                    return static_cast<int>(std::lround(double(face * divisions + i) *
+                        size / (tiles * divisions)));
+                };
+                const auto w = m_session.workingImage.width, h = m_session.workingImage.height;
+                const int pixelX0 = edge(column, expanded.x, 3, w);
+                const int pixelY0 = edge(row, expanded.y, 2, h);
+                const int pixelX1 = std::max(pixelX0, edge(column, expanded.x + 1, 3, w) - 1);
+                const int pixelY1 = std::max(pixelY0, edge(row, expanded.y + 1, 2, h) - 1);
 
                 for (int py = pixelY0; py <= pixelY1; py++) {
                     for (int px = pixelX0; px <= pixelX1; px++) {
@@ -1709,33 +1723,7 @@ namespace vitru {
             ? TextureMapChannel::BaseColor
             : m_selectedChannel;
         MaterialSlot& material = preview.materials[m_target.materialIndex];
-        std::string* id = channel == TextureMapChannel::EmissiveColor
-            ? &material.emissiveTextureId
-            : &material.baseColorTextureId;
-        TextureResource* texture = preview.findTexture(*id);
-        if (!texture) {
-            TextureResource created;
-            created.id = channel == TextureMapChannel::EmissiveColor
-                ? "__tm_working_emissive"
-                : "__tm_working_basecolor";
-            created.relativePath = channel == TextureMapChannel::EmissiveColor
-                ? "textures/working_emissive.png"
-                : "textures/working_basecolor.png";
-            created.usage = channel == TextureMapChannel::EmissiveColor
-                ? TextureUsage::Emissive
-                : TextureUsage::BaseColor;
-            created.colorSpace = TextureColorSpace::SRGB;
-            preview.textures.push_back(std::move(created));
-            *id = preview.textures.back().id;
-            texture = &preview.textures.back();
-        }
-        texture->width = m_session.workingImage.width;
-        texture->height = m_session.workingImage.height;
-        texture->channels = 4u;
-        texture->pixels = m_session.workingImage.pixels;
-        texture->loaded = true;
-        texture->valid = true;
-        texture->sourcePath.clear();
+        if (!ensureEditableTexture(preview, channel, m_session.workingImage)) return *canonical;
         if (channel == TextureMapChannel::EmissiveColor) {
             material.emissiveIntensity = m_session.emissiveIntensity;
             material.emissiveFactor[0] = 1.0f;
@@ -2446,7 +2434,8 @@ bool TextureMap2DWorkspace::handleLayer3Input(
         const bool changed = adjustRuntimeValue(
             m_runtimeRow,
             input.action == WorkspaceInputAction::Decrease ? -1 : 1);
-        if (changed) reloadPreviewMesh(services);
+        if (changed && (m_subLayer != TextureMapSubLayer::PixelEditor ||
+            m_session.viewMode == TextureMapViewMode::Preview)) reloadPreviewMesh(services);
         return true;
     }
     if (input.action == WorkspaceInputAction::ZoomIn ||
@@ -2520,14 +2509,13 @@ bool TextureMap2DWorkspace::handleLayer3Input(
         const bool inside =
             pointerToEditorCell(input.x, input.y, cellX, cellY);
         if (input.action == WorkspaceInputAction::PointerMove) {
-            setCursorCell(cellX, cellY);
-            continueAuthoringStroke(cellX, cellY);
-            reloadPreviewMesh(services);
+            // The flat editor reads workingImage. TAB and review upload the result.
+            setCursorCell(inside ? cellX : -1, inside ? cellY : -1);
+            if (inside) continueAuthoringStroke(cellX, cellY);
             return true;
         }
         if (input.action == WorkspaceInputAction::PointerDown) {
-            if (inside) beginAuthoringStroke(cellX, cellY);
-            reloadPreviewMesh(services);
+            if (inside && input.button == GLUT_LEFT_BUTTON) beginAuthoringStroke(cellX, cellY);
             return true;
         }
         if (input.action == WorkspaceInputAction::PointerUp) {
@@ -2976,7 +2964,14 @@ TextureMap2DWorkspace::buildLayer1TransitionPresentation() const {
                 selectable("[5] ALPHA { " +
                     std::to_string(m_session.paintColor[3]) + " }", 4)
             }, p);
-            reviewRow = 5;
+            if (m_selectedChannel == TextureMapChannel::EmissiveColor) {
+                char intensity[64]{};
+                std::snprintf(intensity, sizeof(intensity), "[6] INTENSITY { %.2f }  %s",
+                    emissiveIntensity(), emissiveIntensity() > 1.f ? "GLOW" :
+                    (emissiveIntensity() > 0.f ? "LIT" : "OFF"));
+                p.sections.back().rows.push_back(selectable(intensity, 5));
+            }
+            reviewRow = runtimeRowCount() - 2;
         }
         else if (m_authoringMode ==
             TextureMapAuthoringMode::Contour) {
@@ -3051,6 +3046,11 @@ TextureMap2DWorkspace::buildLayer1TransitionPresentation() const {
     p.footerLine2 = m_runtimeStatusMessage.empty()
         ? "Q: STRUCTURAL LAYER NAVIGATION | DIRTY EXIT IS BLOCKED"
         : m_runtimeStatusMessage;
+    if (m_subLayer == TextureMapSubLayer::PixelEditor &&
+        m_authoringMode == TextureMapAuthoringMode::Coloring && m_runtimeStatusMessage.empty())
+        p.footerLine2 = m_selectedChannel == TextureMapChannel::EmissiveColor
+            ? "E on RGB: Pure color    E on alpha: Erase / paint    Intensity > 1: Glow"
+            : "E on RGB: Pure color    E on alpha: Toggle 0 / 255";
     return p;
 }
 

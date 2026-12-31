@@ -154,6 +154,29 @@ static const char* modelFragmentShader = STRINGIFY(
 	uniform int uUseEmissiveTexture;
 	uniform vec3 uEmissiveFactor;
 	uniform float uEmissiveIntensity;
+	uniform vec2 uEmissiveTexel;
+
+	vec3 emissionAt(vec2 uv) {
+		vec4 c = texture2D(uEmissiveTexture, uv);
+		return c.rgb * c.a;
+	}
+
+	vec3 visorGlow(vec2 uv) {
+		// A small surface halo. Keep the samples inside the current box-atlas face.
+		vec2 tile = vec2(3.0, 2.0);
+		vec2 lo = floor(uv * tile) / tile;
+		vec2 hi = lo + 1.0 / tile - 0.5 * uEmissiveTexel;
+		lo += 0.5 * uEmissiveTexel;
+		vec2 stepUV = max(uEmissiveTexel, vec2(0.002, 0.003));
+		vec3 spill = vec3(0.0);
+		for (int i = 0; i < 8; ++i) {
+			float angle = float(i) * 0.78539816;
+			vec2 d = vec2(cos(angle), sin(angle)) * stepUV;
+			spill += 0.045 * emissionAt(clamp(uv + d, lo, hi));
+			spill += 0.022 * emissionAt(clamp(uv + 2.5 * d, lo, hi));
+		}
+		return spill;
+	}
 
 	void main() {
 		vec3 N = normalize(vNormalEye);
@@ -168,10 +191,16 @@ static const char* modelFragmentShader = STRINGIFY(
 		vec4 surfaceColor = sampledBaseColor * uColor;
 		if (uAlphaMask != 0 && surfaceColor.a < uAlphaCutoff) discard;
 
-		vec3 emissiveSample = uUseEmissiveTexture != 0
-			? texture2D(uEmissiveTexture, vTexcoord).rgb
-			: vec3(1.0);
-		vec3 emissive = emissiveSample * uEmissiveFactor * uEmissiveIntensity;
+		vec3 emissive = vec3(0.0);
+		if (uEmissiveIntensity > 0.0) {
+			vec3 source = vec3(1.0);
+			if (uUseEmissiveTexture != 0) {
+				source = emissionAt(vTexcoord);
+				if (uEmissiveIntensity > 1.0)
+					source += (1.0 - 1.0 / uEmissiveIntensity) * visorGlow(vTexcoord);
+			}
+			emissive = source * uEmissiveFactor * uEmissiveIntensity;
+		}
 		gl_FragColor = vec4(surfaceColor.rgb * lighting + emissive, surfaceColor.a);
 
 	}

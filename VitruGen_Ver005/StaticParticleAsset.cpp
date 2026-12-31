@@ -119,12 +119,33 @@ SubLinkPreviewTransform evaluateSubLinkPreview(const SubLinkDefinition& link, co
 		link.jointOffset.z + swing.z + slide.z }, clamped.rotationDegrees, link.meshRotationDegrees };
 }
 
+const char* CollisionProxy::shapeName() const {
+	switch (shape) {
+	case Shape::Sphere: return "SPHERE";
+	case Shape::Ellipsoid: return "ELLIPSOID";
+	case Shape::Capsule: return "CAPSULE";
+	default: return "INVALID";
+	}
+}
+
+bool CollisionProxy::validScale() const {
+	const auto valid = [](float v) { return v >= .25f && v <= 1.f; };
+	if (!valid(scale.x) || !valid(scale.y) || !valid(scale.z)) return false;
+	switch (shape) {
+	case Shape::Sphere: return scale.x == 1.f && scale.y == 1.f && scale.z == 1.f;
+	case Shape::Ellipsoid: return true;
+	case Shape::Capsule: return scale.x == scale.z && scale.y == 1.f;
+	default: return false;
+	}
+}
+
 bool StaticParticleAsset::validateSubLinks(std::vector<std::string>* errors, bool requirePayload) const {
 	bool ok = true;
 	auto reject = [&](const std::string& message) { ok = false; addError(errors, message); };
+	if (!collision.validScale()) reject("Invalid particle collision shape or scale.");
 	std::array<bool, kSubLinkSlotCount> occupied{};
 	if (subLinks.size() > kSubLinkSlotCount) reject("Static particle permits at most four sub-links.");
-	if ((schemaVersion == kStaticParticleSchemaVersion || !subLinks.empty()) &&
+	if ((schemaVersion == kStaticParticleSchemaVersion || !subLinks.empty() || collision.shape != CollisionProxy::Shape::Sphere) &&
 		(!finite(collision.radius) || collision.radius <= 0.0f))
 		reject("VSPA assembly requires one positive finite collision radius.");
 	for (const auto& link : subLinks) {
@@ -143,7 +164,7 @@ bool StaticParticleAsset::validateSubLinks(std::vector<std::string>* errors, boo
 		}
 		if (!finite(link.slideMin) || !finite(link.slideMax) || link.slideMin > 0 || link.slideMax < 0)
 			reject(prefix + "slide bounds must be finite and contain zero.");
-		int spawn = 0, thruster = 0;
+		int spawn = 0;
 		for (const auto& emitter : link.emitters) {
 			if (!emitter.enabled) continue;
 			if (emitter.type < SubLinkEmitterType::None || emitter.type >= SubLinkEmitterType::Count ||
@@ -151,9 +172,8 @@ bool StaticParticleAsset::validateSubLinks(std::vector<std::string>* errors, boo
 				emitter.yawDeg < 0 || emitter.yawDeg >= 360)
 				reject(prefix + "emitter configuration is invalid.");
 			spawn += emitter.type == SubLinkEmitterType::Spawn;
-			thruster += emitter.type == SubLinkEmitterType::Thruster;
 		}
-		if (spawn > 1 || thruster > 1) reject(prefix + "only one SPAWN and one THRUSTER are allowed.");
+		if (spawn > 1) reject(prefix + "only one SPAWN is allowed per link.");
 		if (!link.attachmentManifest.empty() && requirePayload && !link.attachment)
 			reject(prefix + "attachment payload is missing.");
 		if (link.attachment) {
