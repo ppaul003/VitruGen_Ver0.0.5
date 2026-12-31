@@ -4,6 +4,11 @@
 #include "particleRotation.cuh"
 #include <cmath>
 #include <fstream>
+#include <algorithm>
+#include <chrono>
+#ifdef _WIN32
+#include <Windows.h>
+#endif
 #include <stdexcept>
 
 using namespace std;
@@ -132,6 +137,14 @@ namespace vitru {
         };
     }
 
+    LinkedProgress linkedProgress(const LinkedParticleAsset& asset) {
+        LinkedProgress result;
+        result.multibody = !asset.nodes.empty() && std::all_of(asset.nodes.begin(), asset.nodes.end(),
+            [](const LinkedNode& node) { return node.enabled && node.bundle; });
+        // No serialized behavior, equipment or control definitions in version 1 yet.
+        return result;
+    }
+
     namespace {
         using J = JsonValue;
         using Rig = LinkedParticleAsset;
@@ -208,6 +221,14 @@ namespace vitru {
             root["schema"] = J("anaheim.vitrugen.linked-particle");
             root["version"] = num(1);
             root["skeleton"] = J(a.name());
+            const auto state = linkedProgress(a);
+            J progress = J::object();
+            progress["multibody"] = J(state.multibody);
+            progress["behavior"] = J(state.behavior);
+            progress["equipment"] = J(state.equipment);
+            progress["controls"] = J(state.controls);
+            progress["finished"] = J(state.finished());
+            root["progress"] = move(progress);
             root["slice"] = num(a.slice);
             root["height"] = num(a.height);
             for (int i = 0; i < a.nodeCount(); ++i) {
@@ -273,7 +294,19 @@ namespace vitru {
             const auto& a = s.arrayItems();
             return make_float3(float(number(a[0], lo, hi)), float(number(a[1], lo, hi)), float(number(a[2], lo, hi)));
         }
-        Rig decode(const fs::path& dir) {
+        void checkPath(const fs::path& path) {
+#ifdef _WIN32
+            const auto attr = GetFileAttributesW(path.c_str());
+            check(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT),
+                "Missing or redirected project path");
+#else
+            check(fs::exists(path) && !fs::is_symlink(path), "Missing or redirected project path");
+#endif
+        }
+
+        J header(const fs::path& dir) {
+            checkPath(dir);
+            checkPath(dir / "manifest.json");
             auto data = bytes(dir / "manifest.json", 1024 * 1024);
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
@@ -281,6 +314,11 @@ namespace vitru {
                 integer(root, "version", 1, 1) == 1, "Unsupported VLPA");
             const auto kind = str(root, "skeleton");
             check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
+            return root;
+        }
+        Rig decode(const fs::path& dir) {
+            const auto root = header(dir);
+            const auto kind = str(root, "skeleton");
             Rig a(kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest);
             a.slice = integer(root, "slice", -63, 63);
             a.height = integer(root, "height", -63, 63);
@@ -356,19 +394,73 @@ namespace vitru {
         }
         catch (const exception& e) { error = e.what(); return false; }
     }
-    bool saveVlpa(const Rig& a, const fs::path& project, int slot, string& error) {
+    bool validLinkedName(const string& name) {
+        if (name.empty() || name.size() > kLinkedNameLimit ||
+            name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != string::npos)
+            return false;
+        auto upper = name;
+        for (auto& c : upper) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+        return upper != "CON" && upper != "PRN" && upper != "AUX" && upper != "NUL" &&
+            !(upper.size() == 4 && (upper.compare(0, 3, "COM") == 0 || upper.compare(0, 3, "LPT") == 0) &&
+                upper[3] >= '0' && upper[3] <= '9');
+    }
+
+    vector<LinkedProjectEntry> linkedProjects(const fs::path& project, string& error) {
+        vector<LinkedProjectEntry> entries;
+        error.clear();
+        try {
+            check(!project.empty(), "Missing project root");
+            const auto root = project / "OUTPUT" / "LINKED_PARTICLES";
+            if (!fs::exists(root)) return entries;
+            checkPath(root);
+            for (const auto& item : fs::directory_iterator(root)) {
+                try {
+                    const auto& dir = item.path();
+                    const auto id = dir.filename().string();
+                    const bool legacy = dir.extension() == ".vlpa";
+                    if (!legacy && !validLinkedName(id)) continue;
+                    const auto kind = str(header(dir), "skeleton");
+                    const auto type = kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest;
+                    if (legacy) {
+                        const auto prefix = kind + "_";
+                        if (id.size() != prefix.size() + 7 || id.compare(0, prefix.size(), prefix) != 0) continue;
+                        const auto digits = id.substr(prefix.size(), 2);
+                        if (digits == "00" || digits.find_first_not_of("0123456789") != string::npos) continue;
+                    }
+                    entries.push_back({id, type, legacy});
+                }
+                catch (const exception&) { continue; } // One bad manifest must not hide other projects.
+            }
+            sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+                return a.legacy != b.legacy ? !a.legacy : a.folder < b.folder;
+            });
+        }
+        catch (const exception& e) { error = e.what(); }
+        return entries;
+    }
+
+    bool readLinkedFolder(const fs::path& folder, Rig& output, string& error) {
+        error.clear();
+        try { output = decode(folder); return true; }
+        catch (const exception& e) { error = e.what(); return false; }
+    }
+
+    static bool writeFolder(const Rig& a, const fs::path& dest, bool overwrite, string& error) {
         fs::path stage;
         bool created = false;
         error.clear();
 
         try {
-            const auto dest = vlpaFolder(project, slot, a.skeletonType());
-            check(!fs::exists(dest), "Occupied slot - choose an empty slot");
             fs::create_directories(dest.parent_path());
+            checkPath(dest.parent_path());
+            if (overwrite) {
+                check(str(header(dest), "skeleton") == a.name(), "Different skeleton - use Save As");
+            }
+            else check(!fs::exists(dest), "Name already exists - choose another");
             stage = dest;
             stage += ".saving";
             created = fs::create_directory(stage);
-            check(created, "Staging folder exists - choose another slot");
+            check(created, "Staging folder exists - use another name");
             auto write = [&](const fs::path& rel, const char* p, size_t size) {
                 relativeFile(rel);
                 fs::create_directories((stage / rel).parent_path());
@@ -387,7 +479,30 @@ namespace vitru {
             write("manifest.json", doc.data(), doc.size());
             const auto verified = decode(stage);
             check(writeJson(encode(verified), 2) == doc, "VLPA round-trip mismatch");
-            fs::rename(stage, dest);
+            for (int i = 0; i < a.nodeCount(); ++i) {
+                const auto& node = a.nodes[i];
+                if (node.enabled && node.bundle)
+                    check(verified.nodes[i].bundle && verified.nodes[i].bundle->files == node.bundle->files,
+                        "Embedded VSPA verification failed");
+            }
+            if (overwrite) {
+                // Preserve the previous tree (including any user-added files) outside the catalog.
+                const auto history = dest.parent_path() / ".history";
+                fs::create_directories(history);
+                checkPath(history);
+                const auto backup = history / (dest.filename().string() + "-" +
+                    to_string(chrono::system_clock::now().time_since_epoch().count()));
+                check(!fs::exists(backup), "Backup name already in use");
+                fs::rename(dest, backup);
+                try { fs::rename(stage, dest); }
+                catch (...) {
+                    error_code ec;
+                    fs::rename(backup, dest, ec);
+                    check(!ec, "Restore previous project from .history");
+                    throw;
+                }
+            }
+            else fs::rename(stage, dest);
             return true;
         }
         catch (const exception& e) {
@@ -395,5 +510,13 @@ namespace vitru {
             if (created) { std::error_code ec; fs::remove_all(stage, ec); }
             return false;
         }
+    }
+    bool saveLinkedProject(const Rig& a, const fs::path& project, const string& name, bool replace, string& error) {
+        if (project.empty() || !validLinkedName(name)) { error = "Invalid or reserved project name"; return false; }
+        return writeFolder(a, project / "OUTPUT" / "LINKED_PARTICLES" / name, replace, error);
+    }
+    bool saveVlpa(const Rig& a, const fs::path& project, int slot, string& error) {
+        try { return writeFolder(a, vlpaFolder(project, slot, a.skeletonType()), false, error); }
+        catch (const exception& e) { error = e.what(); return false; }
     }
 } // namespace vitru

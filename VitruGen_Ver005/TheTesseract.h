@@ -70,6 +70,10 @@ public:
 	WorkspaceMenuPresentation menu() const;
 	bool handleMenuCommand(int command);
 	SingleParticleWorkspace::HostRequest takeSingleParticleHostRequest();
+	bool linkedActive() const { return m_activeWorkspace == &m_linkedParticlesWorkspace; }
+	bool handleLinkedProjectKey(unsigned char key) {
+		return linkedActive() && m_linkedParticlesWorkspace.handleProjectKey(key);
+	}
 	bool takeLinkedNodeLoad() { return m_linkedParticlesWorkspace.takeNodeLoad(); }
 	bool finishLinkedNodeLoad(const vitru::StaticParticleAsset& asset) {
 		return m_activeWorkspace == &m_linkedParticlesWorkspace &&

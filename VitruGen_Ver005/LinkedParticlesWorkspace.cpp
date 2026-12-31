@@ -22,7 +22,7 @@ namespace {
     using Layer = TheArbiter::ApplicationLayer;
     using glm::vec3;
 
-    constexpr const char* modes[] = { "MS_TEST", "FRAME_Z50", "VEHICLE_NODE", "SHIP_NODE" };
+    constexpr const char* modes[] = { "MS_TEST", "FRAME_Z50" };
 
     enum MenuCommand { 
         PickNode = 100, 
@@ -197,38 +197,7 @@ struct LinkedParticlesWorkspace::Visual {
     }
 };
 
-struct LinkedParticlesWorkspace::StoredDraft {
-    vitru::LinkedParticleAsset asset;
-    array<unique_ptr<Visual>, MaxNodes> models;
-    int slot = 1, activeSlot = 0;
-};
-
 LinkedParticlesWorkspace::LinkedParticlesWorkspace() = default;
-
-void LinkedParticlesWorkspace::switchSkeleton(vitru::LinkedSkeleton next) {
-    if (next == skeletonType()) return;
-    auto& previous = storedDrafts[int(skeletonType())];
-    previous = make_unique<StoredDraft>();
-    previous->asset = std::move(static_cast<vitru::LinkedParticleAsset&>(*this));
-    previous->models = std::move(visuals);
-    previous->slot = slot;
-    previous->activeSlot = activeSlot;
-    auto& incoming = storedDrafts[int(next)];
-    if (incoming) {
-        static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(incoming->asset);
-        visuals = std::move(incoming->models);
-        slot = incoming->slot;
-        activeSlot = incoming->activeSlot;
-        incoming.reset();
-    }
-    else {
-        static_cast<vitru::LinkedParticleAsset&>(*this) = vitru::LinkedParticleAsset(next);
-        visuals = {};
-        slot = 1;
-        activeSlot = 0;
-    }
-    resetAssemblySession();
-}
 
 void LinkedParticlesWorkspace::resetAssemblySession() {
     pending = PendingAction::None;
@@ -242,14 +211,13 @@ void LinkedParticlesWorkspace::resetAssemblySession() {
     targets = {};
     loadRequested = false;
     select(Master);
-    armed = picked = panel = false;
+    armed = picked = panel = hasSelection = false;
 }
 LinkedParticlesWorkspace::~LinkedParticlesWorkspace() = default;
 
 bool LinkedParticlesWorkspace::initialize(WorkspaceServices & s) {
     arbiter = s.arbiter;
     project = s.projectRoot.empty() ? filesystem::current_path() : s.projectRoot;
-    refreshSlot();
     return arbiter != nullptr;
 }
 
@@ -265,6 +233,9 @@ void LinkedParticlesWorkspace::camera(WorkspaceServices & s) const {
 
 void LinkedParticlesWorkspace::enter(WorkspaceServices & s) {
     arbiter = s.arbiter;
+    focusValue = false;
+    status.clear();
+    refreshCatalog();
     row = 0;
     camera(s);
 }
@@ -281,7 +252,7 @@ void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
 
 void LinkedParticlesWorkspace::shutdown() {
     visuals = {};
-    storedDrafts = {};
+    naming.reset();
     for (auto& node : nodes) node.bundle.reset();
 }
 
@@ -297,67 +268,109 @@ void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, Worksp
     }
 }
 
-void LinkedParticlesWorkspace::refreshSlot() {
-    error_code ec;
-    occupied = std::filesystem::exists(vitru::vlpaFolder(project, slot, skeletonType()), ec) || bool(ec);
-    pending = PendingAction::None;
+void LinkedParticlesWorkspace::refreshCatalog() {
+    const auto prior = projectIndex < int(catalog.size()) ? catalog[projectIndex].folder : string();
+    string error;
+    catalog = vitru::linkedProjects(project, error);
+    projectIndex = 0;
+    for (int i = 0; i < int(catalog.size()); ++i)
+        if (catalog[i].folder == prior) projectIndex = i;
+    if (!error.empty()) status = "Catalog failed: " + error.substr(0, 42);
 }
 
-void LinkedParticlesWorkspace::saveAssembly() {
-    std::string error;
-    if (vitru::saveVlpa(*this, project, slot, error)) {
-        activeSlot = slot;
-        status = string("Saved ") + name() + " " + to_string(slot) + " (rest pose)";
-    }
-    else status = "Save failed: " + error.substr(0, 74);
-    refreshSlot();
+void LinkedParticlesWorkspace::saveAssembly(bool saveAs) {
+    pending = PendingAction::None;
+    status.clear();
+    naming.beginAssetName("PROJECT NAME", saveAs || !vitru::validLinkedName(activeName)
+        ? string() : activeName, vitru::kLinkedNameLimit);
 }
 
-void LinkedParticlesWorkspace::loadAssembly(WorkspaceServices & s) {
-    if (!occupied) { status = "Empty slot"; return; }
-    if (pending != PendingAction::Load) { pending = PendingAction::Load; return; }
-    pending = PendingAction::None;
-
-    try {
-        vitru::LinkedParticleAsset staged(skeletonType());
-        std::string error;
-        if (!vitru::loadVlpa(project, slot, staged, error, skeletonType())) throw runtime_error(error);
-        decltype(visuals) replacement{};
-        for (int i = 0; i < nodeCount(); i++) {
-            const auto& bundle = staged.nodes[i].bundle;
-            if (!bundle) continue;
-            vitru::StaticParticleAsset asset;
-            vitru::StaticAssetOperationReport report;
-            const auto manifest = vitru::vlpaFolder(project, slot, skeletonType()) / "particles" / to_string(i) / bundle->manifest;
-            if (!s.renderer || !vitru::readStaticParticleSource(manifest, asset, report) ||
-                !(replacement[i] = Visual::upload(asset, *s.renderer)))
-                throw runtime_error(std::string("VSPA error at ") + staged.nodes[i].name);
+bool LinkedParticlesWorkspace::handleProjectKey(unsigned char key) {
+    if (!naming.isActive()) return false;
+    const auto action = naming.handleRawKey(key);
+    if (action == TextEntryAction::Committed) {
+        const auto id = naming.getNormalizedText();
+        naming.reset();
+        string error;
+        // A user can only update the project they opened, never an unrelated folder.
+        if (!vitru::saveLinkedProject(*this, project, id, id == activeName, error)) {
+            naming.beginAssetName("PROJECT NAME", id, vitru::kLinkedNameLimit);
+            status = "Save failed: " + error.substr(0, 46);
+            return true;
         }
+        dirty = false;
+        activeName = id;
+        status = "Saved " + id + " (rest pose)";
+        refreshCatalog();
+        loadMode = true;
+        for (int i = 0; i < int(catalog.size()); ++i)
+            if (catalog[i].folder == id) projectIndex = i;
+    }
+    else if (action == TextEntryAction::Cancelled) {
+        naming.reset();
+        status = "Save cancelled";
+    }
+    else if (action == TextEntryAction::Rejected) status = naming.getStatusMessage();
+    else status.clear();
+    return true;
+}
 
+void LinkedParticlesWorkspace::openProject(WorkspaceServices& s) {
+    if (dirty && pending != PendingAction::ReplaceDraft) {
+        pending = PendingAction::ReplaceDraft;
+        return;
+    }
+    pending = PendingAction::None;
+    try {
+        string id;
+        vitru::LinkedParticleAsset staged(static_cast<vitru::LinkedSkeleton>(skeleton));
+        decltype(visuals) replacement{};
+        if (loadMode) {
+            const auto& entry = catalog.at(projectIndex);
+            id = entry.folder;
+            const auto folder = project / "OUTPUT" / "LINKED_PARTICLES" / id;
+            string error;
+            if (!vitru::readLinkedFolder(folder, staged, error)) throw runtime_error(error);
+            if (entry.skeleton != staged.skeletonType()) throw runtime_error("Skeleton changed on disk");
+            for (int i = 0; i < staged.nodeCount(); ++i) {
+                const auto& bundle = staged.nodes[i].bundle;
+                if (!bundle) continue;
+                vitru::StaticParticleAsset asset;
+                vitru::StaticAssetOperationReport report;
+                const auto manifest = folder / "particles" / to_string(i) / bundle->manifest;
+                if (!s.renderer || !vitru::readStaticParticleSource(manifest, asset, report) ||
+                    !(replacement[i] = Visual::upload(asset, *s.renderer)))
+                    throw runtime_error(string("VSPA error at ") + staged.nodes[i].name);
+            }
+        }
         static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(staged);
         visuals.swap(replacement);
-        activeSlot = slot;
+        activeName = std::move(id);
+        dirty = false;
+        skeleton = int(skeletonType());
         resetAssemblySession();
-        row = MultibodyRow;
+        arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
+        row = loadMode ? MultibodyRow : ZPositionRow;
     }
-
     catch (const exception& e) {
-        status = "Load failed: " + string(e.what()).substr(0, 67);
+        status = "Load failed: " + string(e.what()).substr(0, 44);
     }
 }
-void LinkedParticlesWorkspace::clearAssembly() {
-    if (pending != PendingAction::Clear) { pending = PendingAction::Clear; return; }
-    // Only discard this in-memory draft. Keep placement, other templates and disk slots.
-    vitru::LinkedParticleAsset fresh(skeletonType());
-    fresh.slice = slice;
-    fresh.height = height;
-    static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(fresh);
-    visuals = {};
-    activeSlot = 0;
-    resetAssemblySession();
-    refreshSlot();
-    row = MultibodyRow;
-    status = "Draft cleared. Saved files unchanged.";
+
+int LinkedParticlesWorkspace::attachedNode(int direction) const {
+    const int count = nodeCount();
+    const int step = direction < 0 ? -1 : 1;
+    for (int k = 0; k < count; ++k) {
+        const int id = (selected + direction + k * step + 2 * count) % count;
+        if (nodes[id].enabled && nodes[id].bundle) return id;
+    }
+    return -1;
+}
+
+void LinkedParticlesWorkspace::clearMesh(int id) {
+    visuals[id].reset();
+    nodes[id].bundle.reset();
+    markDraft();
 }
 
 void LinkedParticlesWorkspace::resetPose() {
@@ -369,7 +382,7 @@ void LinkedParticlesWorkspace::preview() {
     page = Page::Preview;
     panel = true;
     row = 0;
-    refreshSlot();
+    pending = PendingAction::None;
 }
 
 bool LinkedParticlesWorkspace::editing() const {
@@ -443,7 +456,7 @@ void LinkedParticlesWorkspace::select(int id) {
     cycleChild(1);
     if (id == Master) candidate = skeletonType() == vitru::LinkedSkeleton::MsTest ? int(Base) : int(Z50Pelvis);
     armed = false;
-    picked = true;
+    picked = hasSelection = true;
     row = 0;
     page = Page::Skeleton;
 }
@@ -476,13 +489,14 @@ int LinkedParticlesWorkspace::rowCount() const {
 }
 
 bool LinkedParticlesWorkspace::available(int i) const {
-    if (arbiter->isDomainSelection()) return i != 2 || skeleton <= 1;
+    if (arbiter->isDomainSelection()) return i != 2 || !loadMode || !catalog.empty();
     if (arbiter->isWorkspaceConfiguration()) {
         switch (i) {
-        case ZPositionRow: case YPositionRow: case LoadAssetRow: case MultibodyRow: return true;
-        case ClearAssetRow: return activeSlot != 0;
-        // Reserve the four branches until they have working editors/runtime.
-        case BehaviorRow: case EquipmentRow: case OperatorRow: case SandboxRow:
+        case ZPositionRow: case YPositionRow: case SaveProjectRow: case MultibodyRow: return true;
+        case ClearAssetRow: return attachedNode() >= 0;
+        case SandboxRow: return vitru::linkedProgress(*this).finished();
+        // Editors are reserved until their data can be authored.
+        case BehaviorRow: case EquipmentRow: case OperatorRow:
         default: return false;
         }
     }
@@ -515,7 +529,7 @@ bool LinkedParticlesWorkspace::available(int i) const {
     else if (page == Page::Preview) {
         if (i == 1) return usable(selected) && node.offset.kind != JointKind3D::Fixed;
         if (i == 2) return usable(selected) && visuals[selected] && !visuals[selected]->definitions.empty();
-        if (i == 5) return !occupied;
+        if (i == 4) return vitru::validLinkedName(activeName);
     }
     else if (page == Page::SubLink) {
         const auto& def = visuals[selected]->definitions[subIndex];
@@ -526,18 +540,28 @@ bool LinkedParticlesWorkspace::available(int i) const {
     return true;
 }
 void LinkedParticlesWorkspace::moveRow(int d) {
+    focusValue = false;
     const int count = rowCount();
     do { row = (row + d + count) % count; } while (!available(row));
 }
 void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
+    if (pending == PendingAction::ReplaceDraft) {
+        pending = PendingAction::None;
+        arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
+        row = SaveProjectRow;
+        camera(s);
+        return;
+    }
     if (pending != PendingAction::None) { pending = PendingAction::None; return; }
+    if (focusValue) { focusValue = false; return; }
 
     if (arbiter->isDomainSelection()) {
         arbiter->requestReturnToGlobalShell(TheArbiter::WorkspaceDomain::GRID_3D);
     }
     else if (arbiter->isWorkspaceConfiguration()) {
         arbiter->setApplicationLayer(Layer::DOMAIN_SELECTION);
-        row = 2;
+        refreshCatalog();
+        row = available(2) ? 2 : 1;
     }
     else if (page != Page::Skeleton) {
         panel = true;
@@ -558,7 +582,7 @@ void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
     else if (picked || armed) picked = armed = false;
     else { 
         arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); 
-        row = MultibodyRow; refreshSlot();
+        row = MultibodyRow; pending = PendingAction::None;
     }
     camera(s);
 }
@@ -615,7 +639,6 @@ void LinkedParticlesWorkspace::adjustPreview(int d) {
         target = vgjoint::limit(joint, target + d * (joint.kind == JointKind3D::Revolute ? vgjoint::rad : .001f));
     }
 
-    else if (row == 4) { slot = (slot - 1 + d + 99) % 99 + 1; refreshSlot(); }
 }
 
 vitru::EntitySample LinkedParticlesWorkspace::sampleDiagnostics() const {
@@ -808,17 +831,28 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
 
     if (arbiter->isDomainSelection()) {
         if (row == 0) vitru::cycleGrid3DWorkspace(*arbiter, d);
-        if (row == 1) skeleton = (skeleton + d + 4) % 4;
+        if (row == 1) {
+            if (!focusValue) {
+                loadMode = !loadMode;
+                if (loadMode) refreshCatalog();
+            }
+            else if (!loadMode) skeleton = (skeleton + d + 2) % 2;
+            else if (!catalog.empty()) {
+                const int count = int(catalog.size());
+                projectIndex = (projectIndex + d + count) % count;
+            }
+        }
     }
     else if (arbiter->isWorkspaceConfiguration()) {
-        if (row == ZPositionRow) slice = std::clamp(slice + d, -63, 63);
-        if (row == YPositionRow) height = std::clamp(height + d, -63, 63);
-        if (row == LoadAssetRow) {
-            for (int k = 0; k < 99; ++k) {
-                slot = (slot - 1 + d + 99) % 99 + 1;
-                refreshSlot();
-                if (occupied) break;
-            }
+        if (row == ZPositionRow || row == YPositionRow) {
+            auto& position = row == ZPositionRow ? slice : height;
+            const int next = std::clamp(position + d, -63, 63);
+            if (position != next) markDraft();
+            position = next;
+        }
+        if (row == ClearAssetRow) {
+            selected = attachedNode();
+            selected = attachedNode(d);
         }
     }
     else if (page == Page::Skeleton) {
@@ -860,32 +894,35 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     if (!available(row)) return;
 
     if (arbiter->isDomainSelection()) {
-        if (row == 2 && skeleton <= 1) {
-            switchSkeleton(skeleton == 0 ? vitru::LinkedSkeleton::MsTest : vitru::LinkedSkeleton::FrameZ50);
-            refreshSlot();
-            arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
-            row = 0;
-        }
+        if (row == 1) focusValue = !focusValue;
+        if (row == 2) openProject(s);
     }
     else if (arbiter->isWorkspaceConfiguration()) {
-        if (row == LoadAssetRow) loadAssembly(s);
-        else if (row == ClearAssetRow) clearAssembly();
+        if (row == SaveProjectRow) saveAssembly();
+        else if (row == ClearAssetRow) {
+            if (pending != PendingAction::Clear) { pending = PendingAction::Clear; return; }
+            pending = PendingAction::None;
+            const int id = attachedNode();
+            clearMesh(id);
+            status = string("Cleared ") + nodes[id].name + " mesh. Joint preserved.";
+            row = MultibodyRow;
+        }
         else if (row == MultibodyRow) {
             arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
-            select(Master);
-            // Resume saved rigs directly. New drafts retain the workplane pick flow.
-            picked = panel = activeSlot > 0;
+            const bool resume = !activeName.empty() || hasSelection;
+            select(selected);
+            picked = panel = hasSelection = resume;
             targets = {};
         }
     }
     else if (page == Page::Skeleton) {
         switch (row) {
         case LoadMeshRow: loadRequested = true; break;
-        case ClearMeshRow: visuals[selected].reset(); nodes[selected].bundle.reset(); row = LoadMeshRow; break;
+        case ClearMeshRow: clearMesh(selected); row = LoadMeshRow; break;
         case ChildNodeRow: startEdit(candidate); break;
         case PhysicsRow: page = Page::Physics; row = 0; break;
         case PreviewRow: preview(); break;
-        case ReturnRow: refreshSlot(); panel = picked = false; row = MultibodyRow;
+        case ReturnRow: pending = PendingAction::None; panel = picked = false; row = MultibodyRow;
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); break;
         }
     }
@@ -917,14 +954,14 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
         if (row == 1) states[selected] = {};
         if (row == 2) { page = Page::SubLink; subIndex = 0; row = 0; }
         else if (row == 3) resetPose();
-        else if (row == 5) { saveAssembly(); row = 4; }
+        else if (row == 4 || row == 5) saveAssembly(row == 4);
         else if (row == 6) back(s);
         else if (row == 7) {
             back(s);
             panel = picked = false;
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
             row = MultibodyRow;
-            refreshSlot();
+            pending = PendingAction::None;
         }
         else if (row == 8) openDiagnostics();
         else if (row == 9) openDamage();
@@ -969,6 +1006,7 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
 
 bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, WorkspaceServices & s) {
     if (!arbiter) return false;
+    if (naming.isActive()) return true;
     const auto a = e.action;
     if (a == Action::Previous || a == Action::Next || a == Action::Decrease || a == Action::Increase) pending = PendingAction::None;
     if (a == Action::Activate || a == Action::Increase || a == Action::Decrease || a == Action::Previous || a == Action::Next || a == Action::Back) status.clear();
@@ -1243,17 +1281,59 @@ WorkspacePresentation LinkedParticlesWorkspace::buildLayer1TransitionPresentatio
 WorkspacePresentation LinkedParticlesWorkspace::buildLayer1Presentation() const {
     auto p = vitru::grid3DSelectionPanel("LINKED_PARTICLES", row == 0);
     auto& list = p.sections.front().rows;
-    list.push_back({ "[2]: SKELETON NODE",modes[skeleton],true,row == 1 });
-    list.push_back({ "[3]: PRESS E TO CONFIGURE SIM","",skeleton <= 1,row == 2 && skeleton <= 1 });
-    p.statusLine = skeleton == 0 ? "MS_TEST - FIXED PLATFORM" :
-        skeleton == 1 ? "FRAME_Z50 - HUMANOID / 23 PARTICLES" : "RESERVED - SELECT MS_TEST OR FRAME_Z50";
-    p.statusTone = skeleton <= 1 ? WorkspaceStatusTone::Ready : WorkspaceStatusTone::Warning;
-    p.footerLine1 = "W/S: Select list    A/D: Change value";
-    p.footerLine2 = "E: Configure    Q: Back one layer";
+    const auto* entry = loadMode && !catalog.empty() ? &catalog[projectIndex] : nullptr;
+    const string value = loadMode ? (entry ? entry->folder : "EMPTY") : modes[skeleton];
+    // Keep the project name legible on the 650 px side panel.
+    const string mode = loadMode ? "[LOAD]" : "[NEW]";
+    const string label = value.size() > 22 ? "[2]: " + mode :
+        value.size() > 12 ? "[2]: PROJECT " + mode : "[2]: LOAD WORKSPACE PROJECT " + mode;
+    list.push_back({ label, value, true, row == 1 });
+    const bool enabled = !loadMode || entry;
+    list.push_back({ "[3]: PRESS E TO CONFIGURE SIM","",enabled,row == 2 && enabled });
+    p.statusTone = WorkspaceStatusTone::Caution;
+    if (pending == PendingAction::ReplaceDraft)
+        p.statusLine = "Unsaved changes. E: Discard and open    Q: Resume draft";
+    else if (!status.empty()) {
+        p.statusLine = status;
+        p.statusTone = WorkspaceStatusTone::Warning;
+    }
+    else if (entry)
+        p.statusLine = string("READY: INCOMPLETE ") + vitru::skeletonName(entry->skeleton) + " PROJECT";
+    else if (loadMode) p.statusLine = "No saved projects in OUTPUT/LINKED_PARTICLES";
+    else {
+        p.statusLine = "READY: GLOBAL SHELL CONFIGURATION VALID";
+        p.statusTone = WorkspaceStatusTone::Ready;
+    }
+    if (row == 1) p.layerLabel += focusValue ? (loadMode ? "    /    SELECT PROJECT" :
+        "    /    SELECT SKELETON") : "    /    SELECT NEW OR LOAD";
+    p.footerLine1 = row == 1 ? (focusValue ? (loadMode ? "A/D: Saved project    E: Edit NEW/LOAD" :
+        "A/D: Skeleton    E: Edit NEW/LOAD") : "A/D: NEW/LOAD    E: Edit skeleton or project") :
+        "W/S: Select list    A/D: Change value";
+    p.footerLine2 = "E on [3]: Configure    Q: Back";
     return p;
 }
 
 WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
+    if (naming.isActive()) {
+        auto p = vitru::grid3DSelectionPanel("LINKED_PARTICLES");
+        p.workspaceName = "SAVE LINKED_PARTICLE PROJECT";
+        p.layerLabel = string("SKELETON: ") + name() + "   /   REST POSE";
+        auto& section = p.sections.front();
+        section.heading = "OUTPUT / LINKED_PARTICLES";
+        section.rows.clear();
+        section.rows.push_back({ "NAME", naming.getBuffer() + "_",true,true });
+        p.statusLine = status;
+        p.statusTone = WorkspaceStatusTone::Warning;
+        if (p.statusLine.empty()) {
+            p.statusTone = WorkspaceStatusTone::Caution;
+            p.statusLine = !activeName.empty() && naming.getBuffer() == activeName ?
+                "Update this project. Previous copy goes to .history" :
+                "New folder. Use letters, digits, spaces, _ or -";
+        }
+        p.footerLine1 = "Enter: Save    Esc: Cancel    Backspace: Erase";
+        p.footerLine2 = "Up to 28 characters. Spaces become underscores.";
+        return p;
+    }
     if (!arbiter || arbiter->isDomainSelection()) return buildLayer1Presentation();
     WorkspacePresentation p;
     p.panelVisible = true;
@@ -1277,42 +1357,39 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         p.panelLayout = WorkspacePanelLayout::GroupedMain;
         p.workspaceName = "LAYER 2 -> GRID_3D MODE CONFIGURATION";
         p.layerLabel = string("MODE: LINKED_PARTICLES     /     ") + name();
-        const auto slotLabel = [](int id) { return (id < 10 ? "0" : "") + to_string(id); };
+        const auto progress = vitru::linkedProgress(*this);
+        const int attached = attachedNode();
         list.heading = "Workspace Position:";
         add("Z-POSITION", to_string(slice));
         add("Y-POSITION", to_string(height));
         section("Asset Management:");
-        add("LOAD LINKED_PARTICLE ASSET", slotLabel(slot) + (occupied ? " / SAVED" : " / EMPTY"));
-        add("CLEAR LOADED ASSET", activeSlot > 0 ? "SLOT " + slotLabel(activeSlot) : activeSlot < 0 ? "DRAFT" : "NONE");
+        add("SAVE LINKED_PARTICLE PROJECT", vitru::validLinkedName(activeName) ? "UPDATE" : "NEW");
+        add("CLEAR LOADED ASSET", attached < 0 ? "NONE" : nodes[attached].name);
         section("Asset Configuration:");
-        add("MULTIBODY MESH / ARTICULATION");
-        add("BEHAVIOR / FSM / ANIMATION");
-        add("EQUIPMENT / WEAPON LOADOUT");
-        add("HUD / CAMERA / CONTROLS");
+        add("MULTIBODY MESH / ARTICULATION", progress.multibody ? "READY" : "WIP");
+        add("BEHAVIOR / FSM / ANIMATION", "RESERVED");
+        add("EQUIPMENT / WEAPON LOADOUT", "RESERVED");
+        add("HUD / CAMERA / CONTROLS", "RESERVED");
         section("Simulation:");
-        add("PLAY ASSET IN SANDBOX");
+        add("PLAY ASSET IN SANDBOX", progress.finished() ? "READY" : "LOCKED");
 
-        if (pending != PendingAction::None) {
-            p.statusLine = pending == PendingAction::Load
-                ? "E again to replace current draft / Q to cancel"
-                : "E again to discard current draft / Q to cancel";
+        if (pending == PendingAction::Clear) {
+            p.statusLine = "E again to remove only this mesh. Q cancels.";
             p.statusTone = WorkspaceStatusTone::Caution;
         }
         else if (!status.empty()) {
             p.statusLine = status;
-            p.statusTone = row == LoadAssetRow ? WorkspaceStatusTone::Warning : WorkspaceStatusTone::Ready;
+            p.statusTone = WorkspaceStatusTone::Ready;
         }
-        else if (row == LoadAssetRow) p.statusLine = "A/D cycles saved slots for this skeleton.";
-        else if (row == ClearAssetRow) p.statusLine = "Clear this draft only. Saved files stay on disk.";
+        else if (row == ClearAssetRow) p.statusLine = "A/D: Attached node    E: Clear mesh only";
         else {
-            int enabled = 0, meshes = 0;
-            for (const auto& node : nodes) if (node.enabled) {
-                ++enabled;
-                if (node.bundle) ++meshes;
-            }
-            p.statusLine = "Nodes " + to_string(enabled) + "/" + to_string(nodeCount()) +
-                "    |    Meshes " + to_string(meshes) + "    |    [6]-[9] reserved";
+            int meshes = 0;
+            for (const auto& node : nodes) if (node.enabled && node.bundle) ++meshes;
+            p.statusLine = (activeName.empty() ? "UNTITLED" : activeName) +
+                (dirty ? " *" : "") + "    |    Meshes " + to_string(meshes) + "/" + to_string(nodeCount());
+            p.statusTone = progress.finished() ? WorkspaceStatusTone::Ready : WorkspaceStatusTone::Caution;
         }
+        p.footerLine2 = "Q: Back    * Unsaved    Sandbox requires [5]-[8]";
     }
     else {
         p.panelLayout = WorkspacePanelLayout::SubLayer;
@@ -1394,11 +1471,11 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add("SUB-LINKS / EMITTERS");
             add("RESET ALL");
             section("Save linked particle");
-            add("OUTPUT SLOT", to_string(slot) + (occupied ? " / IN USE" : " / EMPTY"));
-            add("SAVE VLPA");
+            add("SAVE AS", activeName.empty() ? "UNTITLED" : activeName);
+            add("SAVE LINKED_PARTICLE PROJECT");
             section("Return");
             add("SKELETON");
-            add("CONFIGURATION / LOAD");
+            add("RETURN TO CONFIGURATION");
             section("Measurements");
             add("ENTITY COM AND ENERGY");
             add("COMPONENT DAMAGE / EVENTS", damage.destroyed() ? "UNIT LOST" :
@@ -1515,7 +1592,7 @@ WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
                 items.push_back({ "Reset all joints and sub-links",ResetRig,true });
                 items.push_back({ "Entity COM and energy",OpenDiagnostics,true });
                 items.push_back({ "Component damage and events",OpenDamage,true });
-                items.push_back({ "Save rest pose in selected slot",SaveRig,!occupied });
+                items.push_back({ "Save linked project",SaveRig,true });
             }
             if (page == Page::Damage) {
                 items.push_back({ "Test impact",TestHit,canHit() });
@@ -1579,10 +1656,10 @@ bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices 
             resetPose(); 
             return true; 
         }
-        if (page == Page::Preview && command == SaveRig && !occupied) {
+        if (page == Page::Preview && command == SaveRig) {
             saveAssembly(); 
             panel = true; 
-            row = 4; return true;
+            row = 5; return true;
         }
         if (page == Page::Configure && command == Commit) { 
             panel = true; 
@@ -1599,9 +1676,8 @@ bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices 
     else if (command == OpenPhysics) { panel = true; page = Page::Physics; row = 0; }
     else if (command == OpenPreview) preview();
     else if (command == Load) loadRequested = true;
-    else if (command == Clear) { 
-        visuals[selected].reset(); 
-        nodes[selected].bundle.reset(); 
+    else if (command == Clear) {
+        clearMesh(selected);
         row = 0;
     }
     else if (command == Edit && selected != Master) startEdit(selected);

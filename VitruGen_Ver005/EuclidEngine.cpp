@@ -781,8 +781,14 @@ void EuclidEngine::onKeyboard(unsigned char key, int x, int y) {
 	if (event.signal == KeyboardInput::KEY_E || event.signal == KeyboardInput::KEY_ENTER ||
 		event.signal == KeyboardInput::KEY_Q) {
 		if (event.signal == m_heldShellCommand) return;
-		if (m_arbiter.isGlobalShell() || m_tesseract.referenceControlsActive())
+		if (m_arbiter.isGlobalShell() || m_tesseract.referenceControlsActive() || m_tesseract.linkedActive())
 			m_heldShellCommand = event.signal;
+	}
+	// Project names own printable keys, Enter and Esc before global shortcuts.
+	if (m_tesseract.handleLinkedProjectKey(key)) {
+		clearHeldAdjustmentInput();
+		glutPostRedisplay();
+		return;
 	}
 	const bool adjustmentKey =
 		event.signal == KeyboardInput::KEY_A ||
@@ -981,6 +987,11 @@ void EuclidEngine::openStaticParticleLoadPanel(StaticAssetJobKind kind) {
 			fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
 			for (; !ec && it != end; it.increment(ec)) {
 				std::error_code fileError;
+				// Project snapshots and backup revisions would duplicate the source OBJ catalog.
+				if (it.depth() == 0 && root == m_outputRoot && it->path().filename() == "LINKED_PARTICLES") {
+					it.disable_recursion_pending();
+					continue;
+				}
 				if (!it->is_regular_file(fileError)) continue;
 				std::string ext = it->path().extension().string();
 				std::transform(ext.begin(), ext.end(), ext.begin(),

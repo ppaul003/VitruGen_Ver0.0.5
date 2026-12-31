@@ -2,6 +2,7 @@
 #define VITRUGEN_LINKED_PARTICLES_WORKSPACE_H
 
 #include "TheArbiter.h"
+#include "TextEntry.h"
 #include "IWorkspace.h"
 #include "LinkedParticleAsset.h"
 #include "componentDamage.h"
@@ -28,6 +29,7 @@ public:
     WorkspaceMenuPresentation buildMenu() const override;
     bool handleMenuCommand(int, WorkspaceServices&) override;
     bool takeNodeLoad();
+    bool handleProjectKey(unsigned char key);
     // Resolved contacts, in order, on the workspace thread during preview.
     std::uint64_t nextImpactId() const { return damage.nextImpact(); }
     bool submitImpact(int node, double energyKJ, std::uint64_t id);
@@ -38,10 +40,10 @@ private:
     using DisplayMode = vitru::LinkedDisplay;
     enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage };
     enum ConfigurationRow {
-        ZPositionRow, YPositionRow, LoadAssetRow, ClearAssetRow, MultibodyRow,
+        ZPositionRow, YPositionRow, SaveProjectRow, ClearAssetRow, MultibodyRow,
         BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
     };
-    enum class PendingAction { None, Load, Clear };
+    enum class PendingAction { None, ReplaceDraft, Clear };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -54,9 +56,6 @@ private:
     static constexpr float kParticleRadiusStep = (kParticleRadiusMax - kParticleRadiusMin) / 16.0f;
     struct Visual;
     std::array<std::unique_ptr<Visual>, MaxNodes> visuals;
-    struct StoredDraft;
-    std::array<std::unique_ptr<StoredDraft>, 2> storedDrafts;
-    void switchSkeleton(vitru::LinkedSkeleton next);
     States states{};
     vitru::ComponentDamage damage;
     int testKJ = 250, pathMode = 0, historyOffset = 0;
@@ -76,19 +75,22 @@ private:
     void openDiagnostics();
     void adjustDiagnostics(int direction);
     ParticleActuator3D draftDrive{};
-    int slot = 1, axis = 0, subIndex = 0;
+    int axis = 0, subIndex = 0;
     std::string status;
     std::filesystem::path project;
-    bool occupied = false;
     PendingAction pending = PendingAction::None;
-    // Zero is a fresh template, -1 an unsaved draft, positive values its source slot.
-    int activeSlot = 0;
-    void markDraft() { if (!activeSlot) activeSlot = -1; }
-    void clearAssembly();
+    bool loadMode = false, focusValue = false, dirty = false, hasSelection = false;
+    int projectIndex = 0;
+    std::vector<vitru::LinkedProjectEntry> catalog;
+    std::string activeName;
+    TextEntrySession naming;
+    void markDraft() { dirty = true; }
     void resetAssemblySession();
-    void refreshSlot();
-    void loadAssembly(WorkspaceServices&);
-    void saveAssembly();
+    void refreshCatalog();
+    void openProject(WorkspaceServices&);
+    void saveAssembly(bool saveAs = false);
+    int attachedNode(int direction = 0) const;
+    void clearMesh(int id);
     void preview();
     void resetPose();
     void adjustPreview(int direction);

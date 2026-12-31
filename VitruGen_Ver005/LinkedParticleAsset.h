@@ -75,6 +75,25 @@ namespace vitru {
     LinkedEmitterPose linkedEmitter(const ParticlePose3D& body, float radiusRatio,
         const SubLinkPreviewTransform& link, const SubLinkEmitterDefinition& emitter);
 
+    // Completion is derived from authored data. Never trust flags from an imported folder.
+    struct LinkedProgress {
+        bool multibody = false, behavior = false, equipment = false, controls = false;
+        bool finished() const { return multibody && behavior && equipment && controls; }
+    };
+    LinkedProgress linkedProgress(const LinkedParticleAsset&);
+    struct LinkedProjectEntry {
+        std::string folder;
+        LinkedSkeleton skeleton;
+        bool legacy;
+    };
+    constexpr size_t kLinkedNameLimit = 28;
+    bool validLinkedName(const std::string&);
+    std::vector<LinkedProjectEntry> linkedProjects(const std::filesystem::path& project, std::string& error);
+    // Independent of the editor project root, for portable bundles and future game import.
+    bool readLinkedFolder(const std::filesystem::path& folder, LinkedParticleAsset& output, std::string& error);
+    bool saveLinkedProject(const LinkedParticleAsset&, const std::filesystem::path& project,
+        const std::string& name, bool replace, std::string& error);
+
     // Each save creates a fresh slot. Load stages the entire assembly before publishing.
     std::filesystem::path vlpaFolder(const std::filesystem::path& project, int slot,
         LinkedSkeleton skeleton = LinkedSkeleton::MsTest);
