@@ -37,6 +37,11 @@ public:
 private:
     using DisplayMode = vitru::LinkedDisplay;
     enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage };
+    enum ConfigurationRow {
+        ZPositionRow, YPositionRow, LoadAssetRow, ClearAssetRow, MultibodyRow,
+        BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
+    };
+    enum class PendingAction { None, Load, Clear };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -74,7 +79,13 @@ private:
     int slot = 1, axis = 0, subIndex = 0;
     std::string status;
     std::filesystem::path project;
-    bool occupied = false, confirmLoad = false;
+    bool occupied = false;
+    PendingAction pending = PendingAction::None;
+    // Zero is a fresh template, -1 an unsaved draft, positive values its source slot.
+    int activeSlot = 0;
+    void markDraft() { if (!activeSlot) activeSlot = -1; }
+    void clearAssembly();
+    void resetAssemblySession();
     void refreshSlot();
     void loadAssembly(WorkspaceServices&);
     void saveAssembly();

@@ -111,6 +111,7 @@ public:
 	// =========================================================
 	int getWidth() const { return m_windowWidth; }
 	int getHeight() const { return m_windowHeight; }
+	int mainPanelExtent() const { return static_cast<int>(m_panelWidth); }
 	int subLayerPanelExtent() const {
 		return static_cast<int>((m_margin + m_panelWidth) * m_subLayerPanelSlide);
 	}
@@ -156,7 +157,8 @@ private:
 	void drawPanelRow(
 		float x,
 		float y,
-		const WorkspacePanelRow& row
+		const WorkspacePanelRow& row,
+		bool dimUnavailable = false
 	);
 
 	void drawSectionDivider(float y);

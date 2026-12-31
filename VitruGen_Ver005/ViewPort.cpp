@@ -8,6 +8,16 @@
 
 using namespace std;
 
+namespace {
+string fitModalText(const string& text, float width, void* font);
+
+// Grouped menus share the header divider and reserve the footer first.
+float groupedHeaderBottom(int height) {
+	return std::clamp(0.25f * height, 166.0f, 235.0f);
+}
+constexpr float groupedFooterInset = 116.0f;
+}
+
 ViewPort::ViewPort() {
 }
 
@@ -339,22 +349,25 @@ void ViewPort::drawPanelBackground() {
 void ViewPort::drawPresentationHeader(const WorkspacePresentation& presentation) {
 
 	const float x = panelX(95.0f);
+	const bool grouped = presentation.panelLayout == WorkspacePanelLayout::GroupedMain;
+	const float bottom = grouped ? groupedHeaderBottom(m_windowHeight) : 235.0f;
+	const float top = grouped ? 74.0f + (bottom - 180.0f) * 0.47f : 100.0f;
 
 	glColor4f(1.0f, 1.0f, 1.0f, m_panelSlide);
 	
 	drawText2D(
-		x, 100.0f,
+		x, top,
 		"ANAHEIM SYSTEMS DYNAMICS",
 		GLUT_BITMAP_HELVETICA_18
 	);
 
 	drawText2D(
-		x, 128.0f,
+		x, top + (grouped ? 24.0f : 28.0f),
 		"VitruGen SIMCAD Ver 0.0.5",
 		GLUT_BITMAP_HELVETICA_18
 	);
 
-	float y = 180.0f;
+	float y = grouped ? bottom - 46.0f : 180.0f;
 
 	if (!presentation.workspaceName.empty()) {
 
@@ -367,7 +380,7 @@ void ViewPort::drawPresentationHeader(const WorkspacePresentation& presentation)
 
 	if (!presentation.layerLabel.empty()) {
 
-		y += 35.0f;
+		y += grouped ? 26.0f : 35.0f;
 		glColor4f(0.72f, 0.78f, 0.82f, m_panelSlide);
 
 		drawText2D(
@@ -400,7 +413,7 @@ void ViewPort::drawPresentationHeader(const WorkspacePresentation& presentation)
 void ViewPort::drawPanelRow(
 	float x,
 	float y,
-	const WorkspacePanelRow& row) {
+	const WorkspacePanelRow& row, bool dimUnavailable) {
 
 	float drawX = panelX(x);
 
@@ -419,6 +432,9 @@ void ViewPort::drawPanelRow(
 			">",
 			GLUT_BITMAP_HELVETICA_18
 		);
+	}
+	else if (dimUnavailable && !row.selectable) {
+		glColor4f(0.49f, 0.55f, 0.61f, m_panelSlide);
 	}
 	else if (row.emphasized) {
 
@@ -478,21 +494,37 @@ void ViewPort::drawSectionDivider(float y) {
 // =============================================================================
 void ViewPort::drawPresentationSections(const WorkspacePresentation& presentation) {
 
+	const bool grouped = presentation.panelLayout == WorkspacePanelLayout::GroupedMain;
 	float y = 280.0f;
 	const float headingX = 95.0f;
-	const float rowX = 95.0f;
+	const float rowX = grouped ? 115.0f : 95.0f;
+	float step = m_rowSpacing;
+	if (grouped) {
+		// One step per heading/row, extra space between groups and room for status.
+		float units = 2.0f;
+		for (const auto& section : presentation.sections)
+			units += float(section.rows.size()) + (section.heading.empty() ? 0.0f : 1.6f);
+		const float top = groupedHeaderBottom(m_windowHeight);
+		step = (std::min)(44.0f, (m_windowHeight - groupedFooterInset - top) / units);
+		y = top + step;
+	}
 	bool contentDrawn = false;
 
 	for (const WorkspacePanelSection& section : presentation.sections) {
 
 		if (!section.heading.empty()) {
 
-			if (contentDrawn)
-				y += 18.0f;
-
-			drawSectionDivider(y);
-
-			y += m_sectionSpacing;
+			if (grouped) {
+				if (contentDrawn) {
+					drawSectionDivider(y - 0.4f * step);
+					y += 0.6f * step;
+				}
+			}
+			else {
+				if (contentDrawn) y += 18.0f;
+				drawSectionDivider(y);
+				y += m_sectionSpacing;
+			}
 			glColor4f(0.85f, 0.95f, 1.0f, m_panelSlide);
 
 			drawText2D(
@@ -502,21 +534,21 @@ void ViewPort::drawPresentationSections(const WorkspacePresentation& presentatio
 				GLUT_BITMAP_HELVETICA_18
 			);
 
-			y += m_rowSpacing;
+			y += step;
 			contentDrawn = true;
 		}
 
 		for (const WorkspacePanelRow& row : section.rows) {
 
-			drawPanelRow(rowX, y, row);
-			y += m_rowSpacing;
+			drawPanelRow(rowX, y, row, grouped);
+			y += step;
 			contentDrawn = true;
 		}
 	}
 
 	if (!presentation.statusLine.empty()) {
 
-		if (contentDrawn) y += 10.0f;
+		if (contentDrawn) y += grouped ? 0.35f * step : 10.0f;
 		float statusAlpha = m_panelSlide;
 
 		// ---------------------------------------------------------
@@ -564,6 +596,11 @@ void ViewPort::drawPresentationSections(const WorkspacePresentation& presentatio
 			break;
 		}
 
+		if (grouped) {
+			const auto line = fitModalText(presentation.statusLine, m_panelWidth - 42.0f - headingX, GLUT_BITMAP_HELVETICA_18);
+			drawText2D(panelX(headingX), y, line.c_str(), GLUT_BITMAP_HELVETICA_18);
+			return;
+		}
 		const string& status = presentation.statusLine;
 
 		size_t lineStart = 0;
@@ -801,8 +838,8 @@ void ViewPort::drawPresentationFooter(const WorkspacePresentation& presentation)
 
 	const float x = panelX(95.0f);
 
-	const float y =
-		static_cast<float>(m_windowHeight) - 135.0f;
+	const bool grouped = presentation.panelLayout == WorkspacePanelLayout::GroupedMain;
+	const float y = static_cast<float>(m_windowHeight) - (grouped ? groupedFooterInset - 26.0f : 135.0f);
 
 	// Footer divider
 	drawSectionDivider(y - 26.0f);
@@ -823,7 +860,7 @@ void ViewPort::drawPresentationFooter(const WorkspacePresentation& presentation)
 	if (!presentation.footerLine2.empty()) {
 
 		drawText2D(
-			x, y + 34.0f,
+			x, y + (grouped ? 24.0f : 34.0f),
 			presentation
 			.footerLine2
 			.c_str(),
@@ -933,10 +970,6 @@ void ViewPort::updateSubLayerPanelAnimation(bool visible) {
 
 	if (m_subLayerPanelSlide > 0.999f)
 		m_subLayerPanelSlide = 1.0f;
-}
-
-namespace {
-string fitModalText(const string& text, float width, void* font);
 }
 
 void ViewPort::drawSubLayerPresentation(const WorkspacePresentation& presentation) {

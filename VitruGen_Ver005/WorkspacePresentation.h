@@ -17,7 +17,10 @@ enum class WorkspacePanelLayout {
 	Main = 0,
 
 	// Layer-3 workspace control panel
-	SubLayer
+	SubLayer,
+
+	// Main panel with tightly grouped rows and a single-line status.
+	GroupedMain
 };
 
 // Presentation-only geometry variants for the Layer-3 tool panel.
