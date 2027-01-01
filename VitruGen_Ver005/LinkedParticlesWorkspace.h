@@ -3,6 +3,7 @@
 
 #include "TheArbiter.h"
 #include "TextEntry.h"
+#include "ViewPort.h"
 #include "IWorkspace.h"
 #include "LinkedParticleAsset.h"
 #include "componentDamage.h"
@@ -30,6 +31,7 @@ public:
     bool handleMenuCommand(int, WorkspaceServices&) override;
     bool takeNodeLoad();
     bool handleProjectKey(unsigned char key);
+    const ViewPort::ObjExportPanelData* projectOperationPanel() const;
     // Resolved contacts, in order, on the workspace thread during preview.
     std::uint64_t nextImpactId() const { return damage.nextImpact(); }
     bool submitImpact(int node, double energyKJ, std::uint64_t id);
@@ -92,6 +94,13 @@ private:
     void refreshCatalog();
     void openProject(WorkspaceServices&);
     void saveAssembly(bool saveAs = false);
+    struct ProjectOperation;
+    std::unique_ptr<ProjectOperation> operation;
+    void beginProjectSave(const std::string& id);
+    void advanceProjectOperation(WorkspaceServices&);
+    void closeProjectOperation();
+    void failProjectOperation(const std::string& error);
+    void queueProjectMesh(WorkspaceServices&);
     int attachedNode(int direction = 0) const;
     void clearMesh(int id);
     void preview();

@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <future>
+#include <chrono>
+#include <cctype>
 
 using namespace std;
 using namespace glm;
@@ -197,6 +200,35 @@ struct LinkedParticlesWorkspace::Visual {
     }
 };
 
+// All workers own their inputs. Only the main thread updates the popup, uploads
+// GL meshes, or swaps the staged assembly into the workspace.
+struct LinkedParticlesWorkspace::ProjectOperation {
+    enum class Phase { Manifest, Mesh, Upload, Save, Done };
+    Phase phase = Phase::Done;
+    ViewPort::ObjExportPanelData panel;
+    string id;
+    filesystem::path folder;
+    bool saving = false;
+    vitru::LinkedSkeleton expected = vitru::LinkedSkeleton::MsTest;
+    unique_ptr<vitru::LinkedParticleAsset> staged;
+    std::array<std::unique_ptr<Visual>, MaxNodes> replacement{};
+    unique_ptr<vitru::StaticParticleAsset> mesh;
+    int next = 0, completed = 0, total = 0;
+    chrono::steady_clock::time_point tick = chrono::steady_clock::now();
+    std::future<vitru::LinkedParticleAsset> manifestJob;
+    std::future<vitru::StaticParticleAsset> meshJob;
+    std::future<void> saveJob;
+
+    explicit ProjectOperation(string name, bool save) : id(std::move(name)), saving(save) {
+        panel.mode = ViewPort::ObjExportPanelMode::WORKING;
+        panel.titleText = saving ? "VITRUGEN LINKED_PARTICLE PROJECT SAVE" : "VITRUGEN LINKED_PARTICLE PROJECT LOAD";
+        panel.progressLabel = saving ? "Saving:" : "Loading:";
+        panel.operationLabel = saving ? "Linked project save" : "Linked project load";
+        panel.indeterminateProgress = true;
+        panel.logLines.push_back("[VLPA] " + id);
+    }
+};
+
 LinkedParticlesWorkspace::LinkedParticlesWorkspace() = default;
 
 void LinkedParticlesWorkspace::resetAssemblySession() {
@@ -241,6 +273,7 @@ void LinkedParticlesWorkspace::enter(WorkspaceServices & s) {
 }
 
 void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
+    operation.reset(); // Futures join before destroying any staged GL resources.
     armed = picked = panel = loadRequested = false;
     page = Page::Skeleton;
     resetPose();
@@ -251,12 +284,17 @@ void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
 }
 
 void LinkedParticlesWorkspace::shutdown() {
+    operation.reset();
     visuals = {};
     naming.reset();
     for (auto& node : nodes) node.bundle.reset();
 }
 
-void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, WorkspaceServices&) {
+void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, WorkspaceServices& s) {
+    if (operation) {
+        advanceProjectOperation(s);
+        return;
+    }
     if (!active() || (page != Page::Preview && page != Page::SubLink &&
         page != Page::Diagnostics && page != Page::Damage)) return;
     damage.advance(frame.deltaTime);
@@ -286,25 +324,19 @@ void LinkedParticlesWorkspace::saveAssembly(bool saveAs) {
 }
 
 bool LinkedParticlesWorkspace::handleProjectKey(unsigned char key) {
+    if (operation) {
+        const auto lowered = static_cast<unsigned char>(std::tolower(key));
+        if (operation->phase == ProjectOperation::Phase::Done &&
+            (lowered == 'e' || lowered == 'q' || key == 13 || key == 27))
+            closeProjectOperation();
+        return true;
+    }
     if (!naming.isActive()) return false;
     const auto action = naming.handleRawKey(key);
     if (action == TextEntryAction::Committed) {
         const auto id = naming.getNormalizedText();
         naming.reset();
-        string error;
-        // A user can only update the project they opened, never an unrelated folder.
-        if (!vitru::saveLinkedProject(*this, project, id, id == activeName, error)) {
-            naming.beginAssetName("PROJECT NAME", id, vitru::kLinkedNameLimit);
-            status = "Save failed: " + error.substr(0, 46);
-            return true;
-        }
-        dirty = false;
-        activeName = id;
-        status = "Saved " + id + " (rest pose)";
-        refreshCatalog();
-        loadMode = true;
-        for (int i = 0; i < int(catalog.size()); ++i)
-            if (catalog[i].folder == id) projectIndex = i;
+        beginProjectSave(id);
     }
     else if (action == TextEntryAction::Cancelled) {
         naming.reset();
@@ -315,46 +347,187 @@ bool LinkedParticlesWorkspace::handleProjectKey(unsigned char key) {
     return true;
 }
 
-void LinkedParticlesWorkspace::openProject(WorkspaceServices& s) {
+const ViewPort::ObjExportPanelData* LinkedParticlesWorkspace::projectOperationPanel() const {
+    return operation ? &operation->panel : nullptr;
+}
+
+void LinkedParticlesWorkspace::failProjectOperation(const string& error) {
+    auto& job = *operation;
+    job.phase = ProjectOperation::Phase::Done;
+    job.panel.mode = ViewPort::ObjExportPanelMode::FAILED;
+    job.panel.indeterminateProgress = false;
+    job.panel.logLines.push_back("[ERROR] " + error);
+    job.panel.logLines.push_back(job.saving ? "[VLPA] Save failed" : "[VLPA] Previous workspace retained");
+    job.panel.statusText = "E / Q: Close";
+    status = (job.saving ? "Save failed: " : "Load failed: ") + error.substr(0, 44);
+    // Discard staged GPU resources on the GL thread.
+    job.replacement = {};
+    job.staged.reset();
+    job.mesh.reset();
+}
+
+void LinkedParticlesWorkspace::closeProjectOperation() {
+    const bool retryName = operation->saving && operation->panel.mode == ViewPort::ObjExportPanelMode::FAILED;
+    const auto id = operation->id;
+    operation.reset();
+    if (retryName) naming.beginAssetName("PROJECT NAME", id, vitru::kLinkedNameLimit);
+}
+
+void LinkedParticlesWorkspace::beginProjectSave(const string& id) {
+    operation = make_unique<ProjectOperation>(id, true);
+    auto& job = *operation;
+    job.phase = ProjectOperation::Phase::Save;
+    job.panel.statusText = "Writing project and embedded VSPA files";
+    job.panel.logLines.push_back("[VLPA] Validating and staging authored rest pose");
+    try {
+        // A user can only update the project they opened, never an unrelated folder.
+        const bool replace = id == activeName;
+        job.saveJob = std::async(std::launch::async,
+            [asset = static_cast<const vitru::LinkedParticleAsset&>(*this), root = project, id, replace]() {
+                string error;
+                if (!vitru::saveLinkedProject(asset, root, id, replace, error)) throw runtime_error(error);
+            });
+    }
+    catch (const exception& e) { failProjectOperation(e.what()); }
+}
+
+void LinkedParticlesWorkspace::openProject(WorkspaceServices&) {
     if (dirty && pending != PendingAction::ReplaceDraft) {
         pending = PendingAction::ReplaceDraft;
         return;
     }
     pending = PendingAction::None;
+    if (!loadMode) {
+        static_cast<vitru::LinkedParticleAsset&>(*this) = vitru::LinkedParticleAsset(static_cast<vitru::LinkedSkeleton>(skeleton));
+        visuals = {};
+        activeName.clear();
+        dirty = false;
+        resetAssemblySession();
+        arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
+        row = ZPositionRow;
+        return;
+    }
+    if (projectIndex < 0 || projectIndex >= int(catalog.size())) return;
+    const auto entry = catalog[projectIndex];
+    operation = make_unique<ProjectOperation>(entry.folder, false);
+    auto& job = *operation;
+    job.folder = project / "OUTPUT" / "LINKED_PARTICLES" / job.id;
+    job.expected = entry.skeleton;
+    job.phase = ProjectOperation::Phase::Manifest;
+    job.panel.statusText = "Reading and validating project";
+    job.panel.logLines.push_back("[VLPA] Reading skeleton, joints and embedded asset dependencies");
     try {
-        string id;
-        vitru::LinkedParticleAsset staged(static_cast<vitru::LinkedSkeleton>(skeleton));
-        decltype(visuals) replacement{};
-        if (loadMode) {
-            const auto& entry = catalog.at(projectIndex);
-            id = entry.folder;
-            const auto folder = project / "OUTPUT" / "LINKED_PARTICLES" / id;
+        job.manifestJob = std::async(std::launch::async, [folder = job.folder, expected = job.expected]() {
+            vitru::LinkedParticleAsset staged(expected);
             string error;
             if (!vitru::readLinkedFolder(folder, staged, error)) throw runtime_error(error);
-            if (entry.skeleton != staged.skeletonType()) throw runtime_error("Skeleton changed on disk");
-            for (int i = 0; i < staged.nodeCount(); ++i) {
-                const auto& bundle = staged.nodes[i].bundle;
-                if (!bundle) continue;
-                vitru::StaticParticleAsset asset;
-                vitru::StaticAssetOperationReport report;
-                const auto manifest = folder / "particles" / to_string(i) / bundle->manifest;
-                if (!s.renderer || !vitru::readStaticParticleSource(manifest, asset, report) ||
-                    !(replacement[i] = Visual::upload(asset, *s.renderer)))
-                    throw runtime_error(string("VSPA error at ") + staged.nodes[i].name);
-            }
-        }
-        static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(staged);
-        visuals.swap(replacement);
-        activeName = std::move(id);
+            if (staged.skeletonType() != expected) throw runtime_error("Skeleton changed on disk");
+            return staged;
+        });
+    }
+    catch (const exception& e) { failProjectOperation(e.what()); }
+}
+
+void LinkedParticlesWorkspace::queueProjectMesh(WorkspaceServices& s) {
+    auto& job = *operation;
+    const auto& nodes = job.staged->nodes;
+    while (job.next < job.staged->nodeCount() && !nodes[job.next].bundle) ++job.next;
+    if (job.next == job.staged->nodeCount()) {
+        // Commit only after every node has been successfully uploaded.
+        static_cast<vitru::LinkedParticleAsset&>(*this) = std::move(*job.staged);
+        visuals.swap(job.replacement);
+        job.replacement = {};
+        job.staged.reset();
+        activeName = job.id;
         dirty = false;
         skeleton = int(skeletonType());
         resetAssemblySession();
         arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
-        row = loadMode ? MultibodyRow : ZPositionRow;
+        row = MultibodyRow;
+        camera(s);
+        job.panel.progressPercent = 100;
+        job.panel.mode = ViewPort::ObjExportPanelMode::COMPLETE;
+        job.panel.logLines.push_back("[VLPA] Skeleton, joints, meshes and sub-links ready");
+        job.panel.statusText = "E / Q: Continue";
+        job.phase = ProjectOperation::Phase::Done;
+        return;
     }
-    catch (const exception& e) {
-        status = "Load failed: " + string(e.what()).substr(0, 44);
+    const auto& node = nodes[job.next];
+    const auto path = job.folder / "particles" / to_string(job.next) / node.bundle->manifest;
+    job.panel.statusText = "Reading node " + to_string(job.completed + 1) + " / " + to_string(job.total);
+    job.panel.logLines.push_back("[VSPA] Reading " + string(node.name));
+    job.phase = ProjectOperation::Phase::Mesh;
+    job.meshJob = std::async(std::launch::async, [path, name = string(node.name)]() {
+        vitru::StaticParticleAsset asset;
+        vitru::StaticAssetOperationReport report;
+        if (!vitru::readStaticParticleSource(path, asset, report)) {
+            string error = "VSPA error at " + name;
+            if (!report.errors.empty()) error += ": " + report.errors.front();
+            throw runtime_error(error);
+        }
+        return asset;
+    });
+}
+
+void LinkedParticlesWorkspace::advanceProjectOperation(WorkspaceServices& s) {
+    auto& job = *operation;
+    using Phase = ProjectOperation::Phase;
+    using Mode = ViewPort::ObjExportPanelMode;
+    if (job.phase == Phase::Done) return;
+    const auto now = chrono::steady_clock::now();
+    if (now - job.tick >= chrono::milliseconds(100)) {
+        job.panel.spinnerFrame = (job.panel.spinnerFrame + 1) % 4;
+        job.tick = now;
     }
+    auto ready = [](auto& future) {
+        return future.valid() && future.wait_for(chrono::milliseconds(0)) == future_status::ready;
+    };
+    try {
+        if (job.phase == Phase::Manifest && ready(job.manifestJob)) {
+            job.staged = make_unique<vitru::LinkedParticleAsset>(job.manifestJob.get());
+            for (const auto& node : job.staged->nodes) if (node.bundle) ++job.total;
+            job.panel.indeterminateProgress = false;
+            job.panel.progressPercent = 0;
+            job.panel.logLines.push_back("[VLPA] Validated " + string(job.staged->name()) +
+                " - " + to_string(job.total) + " mesh nodes");
+            queueProjectMesh(s);
+        }
+        else if (job.phase == Phase::Mesh && ready(job.meshJob)) {
+            job.mesh = make_unique<vitru::StaticParticleAsset>(job.meshJob.get());
+            job.panel.statusText = "Uploading node " + to_string(job.completed + 1) + " / " + to_string(job.total);
+            job.phase = Phase::Upload;
+            // Let the next idle/display cycle present this stage before GL work.
+        }
+        else if (job.phase == Phase::Upload) {
+            const auto& node = job.staged->nodes[job.next];
+            if (!s.renderer || !(job.replacement[job.next] = Visual::upload(*job.mesh, *s.renderer)))
+                throw runtime_error(string("GPU upload failed at ") + node.name);
+            job.mesh.reset();
+            ++job.completed;
+            job.panel.logLines.push_back("[GPU] Ready: " + string(node.name));
+            job.panel.progressPercent = 100 * job.completed / job.total;
+            ++job.next;
+            queueProjectMesh(s);
+        }
+        else if (job.phase == Phase::Save && ready(job.saveJob)) {
+            job.saveJob.get();
+            // Persistence completed before changing editor state.
+            dirty = false;
+            activeName = job.id;
+            status = "Saved " + job.id + " (rest pose)";
+            refreshCatalog();
+            loadMode = true;
+            for (int i = 0; i < int(catalog.size()); ++i)
+                if (catalog[i].folder == job.id) projectIndex = i;
+            job.panel.indeterminateProgress = false;
+            job.panel.progressPercent = 100;
+            job.panel.mode = Mode::COMPLETE;
+            job.panel.statusText = "E / Q: Close";
+            job.panel.logLines.push_back("[VLPA] Project and embedded assets saved");
+            job.phase = Phase::Done;
+        }
+    }
+    catch (const exception& e) { failProjectOperation(e.what()); }
 }
 
 int LinkedParticlesWorkspace::attachedNode(int direction) const {
@@ -1047,7 +1220,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
 }
 
 bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) const {
-    return (e.action == Action::Increase || e.action == Action::Decrease) &&
+    return !operation && (e.action == Action::Increase || e.action == Action::Decrease) &&
         ((arbiter->isWorkspaceConfiguration() && (row == ZPositionRow || row == YPositionRow)) ||
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
                 page == Page::Configure ? row >= 2 && row <= 7 :
@@ -1059,7 +1232,7 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
 
 bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, WorkspaceServices & s) {
     if (!arbiter) return false;
-    if (naming.isActive()) return true;
+    if (operation || naming.isActive()) return true;
     const auto a = e.action;
     if (a == Action::Previous || a == Action::Next || a == Action::Decrease || a == Action::Increase) pending = PendingAction::None;
     if (a == Action::Activate || a == Action::Increase || a == Action::Decrease || a == Action::Previous || a == Action::Next || a == Action::Back) status.clear();
@@ -1665,7 +1838,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
 
 WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
     WorkspaceMenuPresentation menu;
-    if (!active() || panel || !picked) return menu;
+    if (operation || !active() || panel || !picked) return menu;
 
     auto& items = menu.items;
     if (page != Page::Skeleton) {
@@ -1708,7 +1881,7 @@ WorkspaceMenuPresentation LinkedParticlesWorkspace::buildMenu() const {
 }
 
 bool LinkedParticlesWorkspace::handleMenuCommand(int command, WorkspaceServices & s) {
-    if (!active() || panel || !picked) return false;
+    if (operation || !active() || panel || !picked) return false;
 
     if (command == Show) { 
         panel = true; 

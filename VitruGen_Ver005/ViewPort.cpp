@@ -2286,7 +2286,7 @@ void ViewPort::drawObjExportPanel(const ObjExportPanelData& data) {
 	drawText2D(
 		textX,
 		progressY,
-		"Loading:",
+		data.progressLabel.c_str(),
 		GLUT_BITMAP_HELVETICA_18
 	);
 
@@ -2297,7 +2297,9 @@ void ViewPort::drawObjExportPanel(const ObjExportPanelData& data) {
 
 	for (int i = 0; i < 20; i++) {
 
-		if (i < filledSlashes) {
+		const bool filled = data.indeterminateProgress && data.mode == ObjExportPanelMode::WORKING
+			? (i / 5 == data.spinnerFrame % 4) : i < filledSlashes;
+		if (filled) {
 			glColor4f(0.30f, 1.0f, 0.55f, 1.0f);
 		}
 		else {
@@ -2319,7 +2321,7 @@ void ViewPort::drawObjExportPanel(const ObjExportPanelData& data) {
 	snprintf(
 		percentText,
 		sizeof(percentText),
-		" %d%%",
+		data.indeterminateProgress && data.mode == ObjExportPanelMode::WORKING ? " ..." : " %d%%",
 		progress
 	);
 
@@ -2348,21 +2350,21 @@ void ViewPort::drawObjExportPanel(const ObjExportPanelData& data) {
 		snprintf(
 			operationLine,
 			sizeof(operationLine),
-			"Static asset operation ... COMPLETE!"
+			"%s ... COMPLETE!", data.operationLabel.c_str()
 		);
 	}
 	else if (data.mode == ObjExportPanelMode::FAILED) {
 		snprintf(
 			operationLine,
 			sizeof(operationLine),
-			"Static asset operation ... FAILED"
+			"%s ... FAILED", data.operationLabel.c_str()
 		);
 	}
 	else {
 		snprintf(
 			operationLine,
 			sizeof(operationLine),
-			"Static asset operation ...%c",
+			"%s ...%c", data.operationLabel.c_str(),
 			spinnerFrames[data.spinnerFrame % 4]
 		);
 	}

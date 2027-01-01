@@ -669,7 +669,7 @@ void EuclidEngine::onDisplay() {
 		isObjExportModalActive()
 		? &m_objExportPanel
 		: isStaticParticleAssetModalActive()
-		? &m_staticAssetPanel : nullptr
+		? &m_staticAssetPanel : m_tesseract.linkedProjectPanel()
 	);
 
 	glutSwapBuffers();
@@ -785,7 +785,10 @@ void EuclidEngine::onKeyboard(unsigned char key, int x, int y) {
 			m_heldShellCommand = event.signal;
 	}
 	// Project names own printable keys, Enter and Esc before global shortcuts.
+	const bool linkedModalWasOpen = m_tesseract.linkedProjectPanel() != nullptr;
 	if (m_tesseract.handleLinkedProjectKey(key)) {
+		if (linkedModalWasOpen != (m_tesseract.linkedProjectPanel() != nullptr))
+			rebuildMenus();
 		clearHeldAdjustmentInput();
 		glutPostRedisplay();
 		return;
@@ -2433,5 +2436,6 @@ bool EuclidEngine::isObjExportWorking() const {
 bool EuclidEngine::isAnyHostModalActive() const {
 	return isObjExportModalActive() ||
 		isStaticParticleAssetModalActive() ||
+		m_tesseract.linkedProjectPanel() != nullptr ||
 		m_hostModalMode != HostModalMode::Hidden;
 }

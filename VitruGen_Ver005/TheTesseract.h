@@ -74,6 +74,9 @@ public:
 	bool handleLinkedProjectKey(unsigned char key) {
 		return linkedActive() && m_linkedParticlesWorkspace.handleProjectKey(key);
 	}
+	const ViewPort::ObjExportPanelData* linkedProjectPanel() const {
+		return linkedActive() ? m_linkedParticlesWorkspace.projectOperationPanel() : nullptr;
+	}
 	bool takeLinkedNodeLoad() { return m_linkedParticlesWorkspace.takeNodeLoad(); }
 	bool finishLinkedNodeLoad(const vitru::StaticParticleAsset& asset) {
 		return m_activeWorkspace == &m_linkedParticlesWorkspace &&

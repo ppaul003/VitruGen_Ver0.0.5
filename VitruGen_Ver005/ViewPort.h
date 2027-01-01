@@ -38,6 +38,10 @@ public:
 
 		int progressPercent = 0;
 		int spinnerFrame = 0;
+		// Optional for other persistence jobs using this same console.
+		bool indeterminateProgress = false;
+		std::string progressLabel = "Loading:";
+		std::string operationLabel = "Static asset operation";
 
 		std::string statusText;
 		std::vector<std::string> logLines;
