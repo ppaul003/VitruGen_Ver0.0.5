@@ -11,7 +11,7 @@
 #include <array>
 #include <memory>
 
-namespace vitru { struct StaticParticleAsset; struct EntitySample; }
+namespace vitru { struct StaticParticleAsset; struct EntitySample; struct LinkedSandbox; }
 
 class LinkedParticlesWorkspace final : public IWorkspace, private vitru::LinkedParticleAsset {
 public:
@@ -40,7 +40,7 @@ public:
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, Idle };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, Idle, Sandbox };
     enum ConfigurationRow {
         ZPositionRow, YPositionRow, SaveProjectRow, ClearAssetRow, MultibodyRow,
         BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
@@ -56,6 +56,7 @@ private:
     static constexpr float kParticleRadiusMin = 0.25f * kParticleRadiusMax;
     static constexpr float kParticleRadiusDefault = 0.5f * (kParticleRadiusMin + kParticleRadiusMax);
     static constexpr float kParticleRadiusStep = (kParticleRadiusMax - kParticleRadiusMin) / 16.0f;
+    std::unique_ptr<vitru::LinkedSandbox> sandbox;
     struct Visual;
     using VisualSet = std::array<std::array<std::unique_ptr<Visual>, vitru::handCases>, MaxNodes>;
     VisualSet visuals{};

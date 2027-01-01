@@ -1,5 +1,6 @@
 #include "renderer_Euclid.h"
 #include "LinkedParticlesWorkspace.h"
+#include "LinkedSandbox.h"
 #include "Camera.h"
 #include "ViewPort.h"
 #include "StaticParticleAssetIO.h"
@@ -274,6 +275,7 @@ void LinkedParticlesWorkspace::enter(WorkspaceServices & s) {
 }
 
 void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
+    sandbox.reset();
     operation.reset(); // Futures join before destroying any staged GL resources.
     armed = picked = panel = loadRequested = false;
     page = Page::Skeleton;
@@ -285,6 +287,7 @@ void LinkedParticlesWorkspace::exit(WorkspaceServices&) {
 }
 
 void LinkedParticlesWorkspace::shutdown() {
+    sandbox.reset();
     operation.reset();
     visuals = {};
     naming.reset();
@@ -294,6 +297,10 @@ void LinkedParticlesWorkspace::shutdown() {
 void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, WorkspaceServices& s) {
     if (operation) {
         advanceProjectOperation(s);
+        return;
+    }
+    if (active() && page == Page::Sandbox) {
+        sandbox->update(frame.deltaTime);
         return;
     }
     if (active() && page == Page::Idle) {
@@ -702,7 +709,8 @@ bool LinkedParticlesWorkspace::available(int i) const {
         switch (i) {
         case ZPositionRow: case YPositionRow: case SaveProjectRow: case MultibodyRow: return true;
         case ClearAssetRow: return attachedNode() >= 0;
-        case SandboxRow: return vitru::linkedProgress(*this).finished();
+        case SandboxRow: return skeletonType() == vitru::LinkedSkeleton::FrameZ50 &&
+            vitru::linkedProgress(*this).multibody;
         // Editors are reserved until their data can be authored.
         case BehaviorRow: return nodes[Chest].enabled && nodes[Head].enabled;
         case EquipmentRow: case OperatorRow:
@@ -1334,6 +1342,23 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             status = string("Cleared ") + nodes[id].name + " mesh. Joint preserved.";
             row = MultibodyRow;
         }
+        else if (row == SandboxRow) {
+            auto test = std::make_unique<vitru::LinkedSandbox>();
+            if (!s.renderer || !test->spawn(*this, s.renderer->getSimBoxSize())) {
+                status = "Check body mass and collision bounds against grid size";
+                return;
+            }
+            sandbox = std::move(test);
+            if (s.camera) s.camera->resetParticleWorkspaceZoom();
+            resetPose();
+            armed = picked = false;
+            targets = {};
+            panel = true;
+            page = Page::Sandbox;
+            row = 0;
+            arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
+            camera(s);
+        }
         else if (row == BehaviorRow) {
             arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
             resetPose();
@@ -1478,7 +1503,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
 }
 
 bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) const {
-    return !operation && (e.action == Action::Increase || e.action == Action::Decrease) &&
+    return !operation && page != Page::Sandbox && (e.action == Action::Increase || e.action == Action::Decrease) &&
         ((arbiter->isWorkspaceConfiguration() && (row == ZPositionRow || row == YPositionRow)) ||
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
                 page == Page::Cases ? row >= 3 && row <= 8 :
@@ -1494,6 +1519,31 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
     if (!arbiter) return false;
     if (operation || naming.isActive()) return true;
     const auto a = e.action;
+    if (active() && page == Page::Sandbox) {
+        if (a == Action::Back) {
+            sandbox.reset();
+            if (s.camera) s.camera->resetParticleWorkspaceZoom();
+            page = Page::Skeleton;
+            panel = false;
+            row = SandboxRow;
+            arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
+            camera(s);
+        }
+        else if (a == Action::Toggle) panel = !panel;
+        else if (a == Action::Previous || a == Action::Next) {
+            if (panel) row = row == 0 ? 4 : 0;
+        }
+        else if (a == Action::Activate || a == Action::Decrease || a == Action::Increase) {
+            if (panel && row == 4) {
+                // Restart both experiments from exactly the same rest pose.
+                sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro);
+                row = 0;
+            }
+            else sandbox->running = !sandbox->running;
+        }
+        else return false; // Camera owns orbit and zoom.
+        return true;
+    }
     if (active() && page == Page::Idle && aim.running) {
         if (a == Action::Activate || a == Action::Back) {
             resetPose();
@@ -1580,9 +1630,10 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     if (w <= 0 || h <= 0) return;
     const float box = static_cast<float>(renderer.getSimBoxSize());
     // Same slice spacing as EuclidRenderer::workplaneZ, regardless of grid preset.
-    const vec3 origin(0, height * box / 128.f, slice * box / 128.f);
+    const bool dropping = active() && page == Page::Sandbox;
+    const vec3 origin = dropping ? vec3(0) : vec3(0, height * box / 128.f, slice * box / 128.f);
     const bool setup = arbiter->isWorkspaceConfiguration();
-    const bool playing = !setup && page == Page::Idle && aim.running;
+    const bool playing = dropping || (!setup && page == Page::Idle && aim.running);
     const bool cockpit = playing && aim.cockpit;
     // Layer 2 previews the authored assembly at its XY workplane placement.
     // Temporary articulation, uncommitted joint edits and test damage stay in Layer 3.
@@ -1596,11 +1647,16 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     for (int i = 0; i < nodeCount(); i++) {
         const bool preview = editing && candidate == i;
         visible[i] = i == Master || nodes[i].enabled || (preview && page != Page::Joint);
-        if (!setup && damage.detached(i, skeletonType())) visible[i] = false;
+        if (!setup && !dropping && damage.detached(i, skeletonType())) visible[i] = false;
         centers[i] = asVec(poses[i].center);
         pivots[i] = asVec(poses[i].pivot);
         const auto q = poses[i].orientation;
         rotations[i] = glm::mat4_cast(glm::quat(q.w, q.x, q.y, q.z));
+        if (dropping) {
+            const auto& part = sandbox->parts[i];
+            centers[i] = vec3(sandbox->center + sandbox->rotation * part.offset);
+            rotations[i] = mat4(glm::mat4_cast(sandbox->rotation * part.rotation));
+        }
     }
 
     glPushAttrib(GL_ALL_ATTRIB_BITS);
@@ -1630,7 +1686,8 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     const float zoom = frame.particleWorkspaceZs / 256.f;
     // Keep the previous 45-degree framing while matching the shader's FOV.
     const float framing = std::tan(22.5f * .01745329252f) / std::tan(fov * .00872664626f);
-    const float distance = (setup ? box * 1.65f : .56f) * zoom * framing;
+    const float distance = (dropping ? float(3.15 * sandbox->height) :
+        setup ? box * 1.65f : .56f) * zoom * framing;
     if (cockpit) {
         glRotatef(180, 0, 1, 0);
         glRotatef(-angle(Chest,0), 1, 0, 0);
@@ -1642,11 +1699,12 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         glRotatef(frame.phiRad * 57.29578f, 1, 0, 0);
         glRotatef(frame.thetaRad * 57.29578f, 0, 1, 0);
     }
-    if (!setup) glTranslatef(0, -origin.y, -origin.z);
+    if (dropping) glTranslatef(0, float(sandbox->halfBox - .86 * sandbox->height), 0);
+    else if (!setup) glTranslatef(0, -origin.y, -origin.z);
     glEnable(GL_DEPTH_TEST);
     renderer.displayWorkspaceGrid3D();
     if (setup || armed) renderer.drawLinkedWorkplane(slice);
-    if (playing) {
+    if (playing && !dropping) {
         // Preview yaw rotates the assembly about its own master, never the grid.
         glTranslatef(origin.x, origin.y, origin.z);
         glRotatef(aim.heading, 0, 1, 0);
@@ -1659,6 +1717,22 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     glDisable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
+
+    if (dropping) {
+        // Give the existing -Y box plane a visible local grid even at high zoom.
+        const float floorY = -box * .5f;
+        const float span = (std::min)(-floorY, 1.5f * float(sandbox->height));
+        glDisable(GL_BLEND);
+        glBegin(GL_LINES);
+        for (int i = -12; i <= 12; ++i) {
+            const float x = span * i / 12;
+            if (i == 0) glColor3f(.22f, .65f, .69f);
+            else glColor3f(.17f, .30f, .37f);
+            glVertex3f(x, floorY, -span); glVertex3f(x, floorY, span);
+            glVertex3f(-span, floorY, x); glVertex3f(span, floorY, x);
+        }
+        glEnd();
+    }
 
     // The editor always shows the active proxy, independent of saved display/cage flags.
     auto showProxy = [&](int i) {
@@ -1710,7 +1784,18 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     }
 
     if (setup || playing) {
-        if (playing) drawReticle(w,h);
+        if (dropping) {
+            glUseProgram(0);
+            glDisable(GL_LIGHTING);
+            glDisable(GL_DEPTH_TEST);
+            glPointSize(7);
+            glColor3f(.25f, 1.f, .62f);
+            glBegin(GL_POINTS);
+            for (const auto& contact : sandbox->contacts)
+                if (contact.normal.y > 0) glVertex3dv(value_ptr(sandbox->center + contact.arm));
+            glEnd();
+        }
+        else if (playing) drawReticle(w,h);
         // Keep the workplane preview clean: no selection rings, joint guides,
         // collision proxies, emitter handles, diagnostics or picking targets.
         targets = {};
@@ -1952,7 +2037,8 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         add("EQUIPMENT / WEAPON LOADOUT", "RESERVED");
         add("HUD / CAMERA / CONTROLS", "RESERVED");
         section("Simulation:");
-        add("PLAY ASSET IN SANDBOX", progress.finished() ? "READY" : "LOCKED");
+        add("PLAY ASSET IN SANDBOX", available(SandboxRow) ?
+            (activeName.empty() ? "UNTITLED" : activeName) : "LOCKED");
 
         if (pending == PendingAction::Clear) {
             p.statusLine = "E again to remove only this mesh. Q cancels.";
@@ -1960,7 +2046,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         }
         else if (!status.empty()) {
             p.statusLine = status;
-            p.statusTone = WorkspaceStatusTone::Ready;
+            p.statusTone = row == SandboxRow ? WorkspaceStatusTone::Warning : WorkspaceStatusTone::Ready;
         }
         else if (row == ClearAssetRow) p.statusLine = "A/D: Attached node    E: Clear mesh only";
         else {
@@ -1970,7 +2056,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 (dirty ? " *" : "") + "    |    Meshes " + to_string(meshes) + "/" + to_string(nodeCount());
             p.statusTone = progress.finished() ? WorkspaceStatusTone::Ready : WorkspaceStatusTone::Caution;
         }
-        p.footerLine2 = "Q: Back    * Unsaved    Sandbox requires [5]-[8]";
+        p.footerLine2 = "Q: Back    * Unsaved    Drop preview requires FRAME_Z50 [5] READY";
     }
     else {
         p.panelLayout = WorkspacePanelLayout::SubLayer;
@@ -2013,7 +2099,41 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             }
         };
 
-        if (page == Page::Idle) {
+        if (page == Page::Sandbox) {
+            const auto& test = *sandbox;
+            const string id = activeName.empty() ? "UNTITLED" : activeName;
+            p.subLayerLabel = "SUB-LAYER_0 PANEL";
+            p.panelContextLine = string(name()) + " - SANDBOX PREVIEW";
+            p.footerLine1 = "W/S: Select    A/D or E: Toggle    TAB: Hide    Q: Back";
+            p.footerLine2 = "Gyro change resets drop    Green dots: Floor contacts";
+            hud.titleLine = "LAYER 3 -> GRID_3D MODE SIMULATION";
+            hud.contextLine = string("MODE: LINKED_PARTICLES / ") + name() + "   SUB-LAYER_0";
+            hud.helpLine = "Orbit / zoom    E: Toggle    TAB: Panel    Q: Exit preview";
+            const string mode = test.running ? "RUN" : "PAUSE";
+            string touching;
+            int count = 0;
+            for (const auto& c : test.contacts) if (c.normal.y > 0) {
+                if (count < 2) touching += (count ? " + " : "") + string(nodes[c.node].name);
+                ++count;
+            }
+            if (count > 2) touching += " ...";
+            hud.objectLine = id + "    " + mode + "    " + reading(test.time) + " s    " +
+                (count ? "CONTACT " + to_string(count) : "AIRBORNE") +
+                "    TILT " + reading(test.tilt()) + " DEG";
+            list.heading = "Sandbox preview";
+            list.rows.push_back({ "[1]: SIMULATION", mode, true, row == 0 });
+            section("Enter === " + id + " ===");
+            for (string label : {"[2]: FPS MODE", "[3]: TPS MODE", "[4]: RTS MODE"})
+                list.rows.push_back({ label, "LOCKED", false, false });
+            section("Stabilization");
+            list.rows.push_back({ "[5]: COM/MASTER GYRO", test.gyro ? "ON" : "OFF", true, row == 4 });
+            section("Drop test   /   +Z forward   /   Earth   /   100 m per unit");
+            list.rows.push_back({ "FLOOR GAP (m)", reading(100 * test.gap), false, false });
+            list.rows.push_back({ "VERTICAL SPEED (m/s)", reading(100 * test.velocity.y), false, false });
+            list.rows.push_back({ "FLOOR", count ? touching : "NO CONTACT", false, false });
+            list.rows.push_back({ "BODY TILT (deg)", reading(test.tilt()), false, false });
+        }
+        else if (page == Page::Idle) {
             p.panelContextLine = string(name()) + " - IDLE / STATIONARY";
             list.heading = nodes[Chest].revoluteAxes()[1].enabled ? "Upper chest yaw" :
                 !idle.follow ? "Chest Y off / root held" :
