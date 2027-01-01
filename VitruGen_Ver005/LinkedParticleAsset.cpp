@@ -215,7 +215,7 @@ namespace vitru {
     LinkedProgress linkedProgress(const LinkedParticleAsset& asset) {
         LinkedProgress result;
         result.multibody = !asset.nodes.empty() && std::all_of(asset.nodes.begin(), asset.nodes.end(),
-            [](const LinkedNode& node) { return node.enabled && node.bundle; });
+            [](const LinkedNode& node) { return node.enabled && node.mesh(node.defaultCase); });
         // No serialized behavior, equipment or control definitions yet.
         return result;
     }
@@ -285,6 +285,9 @@ namespace vitru {
         }
 
         string partPath(int i) { return "particles/" + to_string(i); }
+        string caseDir(int i, int k) {
+            return k ? "cases/" + to_string(i) + "/" + to_string(k) : partPath(i);
+        }
         J num(double n) { return J(n); }
         J xyz(float3 v) {
             auto a = J::array();
@@ -346,12 +349,49 @@ namespace vitru {
                         extra.push(move(item));
                     }
                     if (!extra.arrayItems().empty()) {
-                        root["version"] = num(2);
+                        if (root.find("version")->number() < 2) root["version"] = num(2);
                         j["extraAxes"] = move(extra);
                     }
                 }
                 v["joint"] = move(j);
+                if (n.hardpoint()) {
+                    J cases = J::array();
+                    bool used = false;
+                    for (int k = 0; k < handCases; ++k) {
+                        const auto& c = n.alignment[k];
+                        const auto& b = n.mesh(k);
+                        if (!b) continue;
+                        used = used || k || c.position.x || c.position.y || c.position.z ||
+                            c.degrees.x || c.degrees.y || c.degrees.z;
+                        J item = J::object();
+                        item["slot"] = num(k);
+                        item["offset"] = xyz(c.position);
+                        item["rotation"] = xyz(c.degrees);
+                        if (k) item["vspa"] = J(caseDir(i,k) + "/" + b->manifest);
+                        cases.push(move(item));
+                    }
+                    if (used) {
+                        root["version"] = num(3);
+                        v["defaultCase"] = num(n.defaultCase);
+                        v["cases"] = move(cases);
+                    }
+                }
                 list.push(move(v));
+            }
+            if (a.idle.authored) {
+                const auto& cfg = a.idle;
+                J idle = J::object();
+                idle["width"] = num(cfg.width);
+                idle["height"] = num(cfg.height);
+                idle["edge"] = num(cfg.edge);
+                idle["delayMs"] = num(cfg.delayMs);
+                idle["turnRate"] = num(cfg.turnRate);
+                idle["sway"] = num(cfg.sway);
+                idle["period"] = num(cfg.period);
+                idle["arm"] = num(cfg.arm);
+                idle["follow"] = J(cfg.follow);
+                root["idle"] = move(idle);
+                root["version"] = num(3);
             }
             root["nodes"] = std::move(list);
             return root;
@@ -403,7 +443,7 @@ namespace vitru {
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
             check(parsed.success && str(root, "schema") == "anaheim.vitrugen.linked-particle" &&
-                integer(root, "version", 1, 2) >= 1, "Unsupported VLPA");
+                integer(root, "version", 1, 3) >= 1, "Unsupported VLPA");
             const auto kind = str(root, "skeleton");
             check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
             return root;
@@ -412,6 +452,21 @@ namespace vitru {
             const auto root = header(dir);
             const auto kind = str(root, "skeleton");
             Rig a(kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest);
+            const int version = integer(root, "version", 1, 3);
+            if (const auto* idle = root.find("idle")) {
+                check(version == 3, "Invalid IDLE version");
+                auto& cfg = a.idle;
+                cfg.width = integer(*idle, "width", 5, 60);
+                cfg.height = integer(*idle, "height", 5, 45);
+                cfg.edge = integer(*idle, "edge", 50, 100);
+                cfg.delayMs = integer(*idle, "delayMs", 0, 2000);
+                cfg.turnRate = integer(*idle, "turnRate", 5, 180);
+                cfg.sway = integer(*idle, "sway", 0, 5);
+                cfg.period = integer(*idle, "period", 2, 12);
+                cfg.arm = integer(*idle, "arm", 0, 3);
+                cfg.follow = flag(*idle, "follow");
+                cfg.authored = true;
+            }
             a.slice = integer(root, "slice", -63, 63);
             a.height = integer(root, "height", -63, 63);
             const auto& list = get(root, "nodes");
@@ -444,7 +499,7 @@ namespace vitru {
                 o.upper = float(number(get(j, "upper"), 0, extent));
                 n.drive.maxSpeed = float(number(get(j, "maxSpeed"), .000001, 1000));
                 if (const auto* extra = j.find("extraAxes")) {
-                    check(integer(root, "version", 1, 2) == 2 && o.kind == JointKind3D::Revolute &&
+                    check(version >= 2 && o.kind == JointKind3D::Revolute &&
                         extra->isArray() && !extra->arrayItems().empty() && extra->arrayItems().size() <= 2,
                         "Invalid additional revolute axes");
                     for (const auto& item : extra->arrayItems()) {
@@ -466,6 +521,29 @@ namespace vitru {
                         "Invalid embedded particle location");
                     n.bundle = snapshot(dir / path);
                 }
+                if (const auto* cases = v.find("cases")) {
+                    check(version == 3 && n.hardpoint() && cases->isArray() &&
+                        cases->arrayItems().size() <= handCases, "Invalid hardpoint cases");
+                    bool found[handCases]{};
+                    for (const auto& item : cases->arrayItems()) {
+                        int k = integer(item, "slot", 0, handCases - 1);
+                        check(!found[k], "Duplicate hand case");
+                        found[k] = true;
+                        if (k) {
+                            const fs::path file = str(item, "vspa");
+                            relativeFile(file);
+                            check(file.parent_path() == fs::path(caseDir(i,k)) &&
+                                fs::canonical(dir / file).lexically_relative(fs::canonical(dir)) == file,
+                                "Invalid embedded case path");
+                            n.mesh(k) = snapshot(dir / file);
+                        }
+                        n.alignment[k].position = triple(item, "offset", -1, 1);
+                        n.alignment[k].degrees = triple(item, "rotation", -180, 180);
+                    }
+                    n.defaultCase = integer(v, "defaultCase", 0, handCases - 1);
+                    check(found[0] == bool(n.bundle) && found[n.defaultCase], "Missing hand case");
+                }
+                else check(!v.find("defaultCase"), "Missing cases");
             }
             check(seen[Rig::Master], "Missing MASTER");
             for (int i = 1; i < a.nodeCount(); i++)
@@ -577,9 +655,11 @@ namespace vitru {
             };
             for (int i = 0; i < a.nodeCount(); i++) {
                 const auto& n = a.nodes[i];
-                if (n.enabled && n.bundle)
-                    for (const auto& file : n.bundle->files)
-                        write(fs::path(partPath(i)) / file.first, file.second.data(), file.second.size());
+                if (!n.enabled) continue;
+                for (int k = 0; k < handCases; ++k)
+                    if (const auto& b = n.mesh(k))
+                        for (const auto& file : b->files)
+                            write(fs::path(caseDir(i,k)) / file.first, file.second.data(), file.second.size());
             }
             const auto doc = writeJson(encode(a), 2);
             write("manifest.json", doc.data(), doc.size());
@@ -587,9 +667,11 @@ namespace vitru {
             check(writeJson(encode(verified), 2) == doc, "VLPA round-trip mismatch");
             for (int i = 0; i < a.nodeCount(); ++i) {
                 const auto& node = a.nodes[i];
-                if (node.enabled && node.bundle)
-                    check(verified.nodes[i].bundle && verified.nodes[i].bundle->files == node.bundle->files,
-                        "Embedded VSPA verification failed");
+                if (!node.enabled) continue;
+                for (int k = 0; k < handCases; ++k)
+                    if (const auto& b = node.mesh(k))
+                        check(verified.nodes[i].mesh(k) && verified.nodes[i].mesh(k)->files == b->files,
+                            "Embedded VSPA verification failed");
             }
             if (overwrite) {
                 // Preserve the previous tree (including any user-added files) outside the catalog.

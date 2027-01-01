@@ -40,6 +40,17 @@ namespace vitru {
         }
     };
 
+    // CASE_0 uses the original VSPA location. All four share one physical node.
+    constexpr int handCases = 4;
+    struct CaseAlignment { float3 position{}, degrees{}; };
+    struct IdleSettings {
+        bool authored = false;
+        int width = 25, height = 18, edge = 95, delayMs = 250;
+        int turnRate = 35, sway = 1, period = 4;
+        bool follow = true;
+        int arm = 0; // off, right, left, both
+    };
+
     struct LinkedNode : KinematicParticle3D {
         LinkedNode(const char* label, int parentIndex, ParticleType3D type = ParticleType3D::Body,
             ParticleMotion3D motion = ParticleMotion3D::Kinematic);
@@ -49,6 +60,18 @@ namespace vitru {
         LinkedDisplay displayMode = LinkedDisplay::Render;
         bool renderCage = true;
         std::shared_ptr<const VspaSnapshot> bundle;
+        std::array<std::shared_ptr<const VspaSnapshot>, handCases - 1> alternatives{};
+        std::array<CaseAlignment, handCases> alignment{};
+        int defaultCase = 0;
+        bool hardpoint() const { return role == ParticleType3D::Hardpoint; }
+        auto& mesh(int slot) { return slot ? alternatives.at(slot - 1) : bundle; }
+        const auto& mesh(int slot) const { return slot ? alternatives.at(slot - 1) : bundle; }
+        void chooseFallback() {
+            if (mesh(defaultCase)) return;
+            defaultCase = 0;
+            for (int k = 0; k < handCases; ++k)
+                if (mesh(k)) { defaultCase = k; break; }
+        }
         // offset and drive own the primary axis, including all version-1 data.
         RevoluteAxes extraAxes{};
         RevoluteAxes revoluteAxes() const;
@@ -83,6 +106,7 @@ namespace vitru {
         int nodeCount() const { return static_cast<int>(nodes.size()); }
         bool isPlatform(int id) const { return skeleton_ == LinkedSkeleton::MsTest && id == Base; }
 
+        IdleSettings idle;
         int slice = 0, height = 0;
         std::vector<LinkedNode> nodes;
 

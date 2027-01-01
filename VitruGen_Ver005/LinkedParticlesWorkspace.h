@@ -40,7 +40,7 @@ public:
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, Idle };
     enum ConfigurationRow {
         ZPositionRow, YPositionRow, SaveProjectRow, ClearAssetRow, MultibodyRow,
         BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
@@ -57,7 +57,26 @@ private:
     static constexpr float kParticleRadiusDefault = 0.5f * (kParticleRadiusMin + kParticleRadiusMax);
     static constexpr float kParticleRadiusStep = (kParticleRadiusMax - kParticleRadiusMin) / 16.0f;
     struct Visual;
-    std::array<std::unique_ptr<Visual>, MaxNodes> visuals;
+    using VisualSet = std::array<std::array<std::unique_ptr<Visual>, vitru::handCases>, MaxNodes>;
+    VisualSet visuals{};
+    int caseSlot = 0;
+    int shownSlot(int id) const;
+    Visual* visual(int id) const;
+    void adjustCase(int d);
+    void adjustIdle(int d);
+    struct IdlePreview {
+        bool running = false, yawTrack = false, pitchTrack = false, haveMouse = false;
+        bool cockpit = false;
+        int x = 0, y = 0;
+        float yawHold = 0, pitchHold = 0;
+        float3 headDirection{0,0,1};
+        float yaw = 0, pitch = 0, heading = 0, quiet = 0, time = 0;
+    } aim;
+    float3 sightAxis() const;
+    void tickIdle(float dt);
+    void drawReticle(int width, int height) const;
+    float angle(int id, int axis) const;
+    void clearCase(int id, int slot);
     States states{};
     vitru::ComponentDamage damage;
     int testKJ = 250, pathMode = 0, historyOffset = 0;
