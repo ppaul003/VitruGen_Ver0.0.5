@@ -166,7 +166,7 @@ struct LinkedParticlesWorkspace::Visual {
         return model;
     }
 
-    void draw(EuclidRenderer& renderer, float radius, bool selected, bool wireframe) const {
+    void draw(EuclidRenderer& renderer, float radius, bool selected, bool wireframe, bool restPose) const {
         // Keep the authored fit and uniformly scale the full VSPA assembly,
         // including attachment pivot/center offsets, about the particle center.
         const float ratio = radius / sourceRadius;
@@ -179,7 +179,7 @@ struct LinkedParticlesWorkspace::Visual {
         for (const auto& def : definitions) {
 
             const auto& link = links[def.slotIndex];
-            const auto pose = vitru::evaluateSubLinkPreview(def, link.pose);
+            const auto pose = vitru::evaluateSubLinkPreview(def, restPose ? vitru::SubLinkPreviewPose{} : link.pose);
             const auto& t = pose.centerOffset;
             const auto& m = pose.motionRotationDegrees;
             const auto& r = pose.restRotationDegrees;
@@ -311,7 +311,7 @@ void LinkedParticlesWorkspace::refreshCatalog() {
     string error;
     catalog = vitru::linkedProjects(project, error);
     projectIndex = 0;
-    for (int i = 0; i < int(catalog.size()); ++i)
+    for (int i = 0; i < int(catalog.size()); i++)
         if (catalog[i].folder == prior) projectIndex = i;
     if (!error.empty()) status = "Catalog failed: " + error.substr(0, 42);
 }
@@ -503,10 +503,10 @@ void LinkedParticlesWorkspace::advanceProjectOperation(WorkspaceServices& s) {
             if (!s.renderer || !(job.replacement[job.next] = Visual::upload(*job.mesh, *s.renderer)))
                 throw runtime_error(string("GPU upload failed at ") + node.name);
             job.mesh.reset();
-            ++job.completed;
+            job.completed++;
             job.panel.logLines.push_back("[GPU] Ready: " + string(node.name));
             job.panel.progressPercent = 100 * job.completed / job.total;
-            ++job.next;
+            job.next++;
             queueProjectMesh(s);
         }
         else if (job.phase == Phase::Save && ready(job.saveJob)) {
@@ -517,7 +517,7 @@ void LinkedParticlesWorkspace::advanceProjectOperation(WorkspaceServices& s) {
             status = "Saved " + job.id + " (rest pose)";
             refreshCatalog();
             loadMode = true;
-            for (int i = 0; i < int(catalog.size()); ++i)
+            for (int i = 0; i < int(catalog.size()); i++)
                 if (catalog[i].folder == job.id) projectIndex = i;
             job.panel.indeterminateProgress = false;
             job.panel.progressPercent = 100;
@@ -533,7 +533,7 @@ void LinkedParticlesWorkspace::advanceProjectOperation(WorkspaceServices& s) {
 int LinkedParticlesWorkspace::attachedNode(int direction) const {
     const int count = nodeCount();
     const int step = direction < 0 ? -1 : 1;
-    for (int k = 0; k < count; ++k) {
+    for (int k = 0; k < count; k++) {
         const int id = (selected + direction + k * step + 2 * count) % count;
         if (nodes[id].enabled && nodes[id].bundle) return id;
     }
@@ -1290,16 +1290,19 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     // Same slice spacing as EuclidRenderer::workplaneZ, regardless of grid preset.
     const vec3 origin(0, height * box / 128.f, slice * box / 128.f);
     const bool setup = arbiter->isWorkspaceConfiguration();
-    const bool editing = this->editing();
-    const auto poses = evaluate(make_float3(origin.x, origin.y, origin.z), states, editing ? candidate : -1, &draft);
+    // Layer 2 previews the authored assembly at its XY workplane placement.
+    // Temporary articulation, uncommitted joint edits and test damage stay in Layer 3.
+    const bool editing = !setup && this->editing();
+    const auto poses = evaluate(make_float3(origin.x, origin.y, origin.z),
+        setup ? States{} : states, editing ? candidate : -1, &draft);
     array<vec3, MaxNodes> centers{}, pivots{};
     array<bool, MaxNodes> visible{};
     array<mat4, MaxNodes> rotations{};
 
     for (int i = 0; i < nodeCount(); i++) {
         const bool preview = editing && candidate == i;
-        visible[i] = i == Master || (!setup && (nodes[i].enabled || (preview && page != Page::Joint)));
-        if (damage.detached(i, skeletonType())) visible[i] = false;
+        visible[i] = i == Master || nodes[i].enabled || (preview && page != Page::Joint);
+        if (!setup && damage.detached(i, skeletonType())) visible[i] = false;
         centers[i] = asVec(poses[i].center);
         pivots[i] = asVec(poses[i].pivot);
         const auto q = poses[i].orientation;
@@ -1358,7 +1361,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         const auto p = centers[i];
         const bool focus = !setup && picked && (editing ? page != Page::Joint && i == candidate : i == selected);
         const bool wireframe = !setup && node.displayMode == DisplayMode::Wireframe;
-        const bool hasMesh = !setup && visuals[i] != nullptr;
+        const bool hasMesh = visuals[i] != nullptr;
 
         const float4 color = 
             node.role == ParticleType3D::GroundContact ? make_float4(0, 1, .25f, 1) :
@@ -1372,7 +1375,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             glPushMatrix();
             glTranslatef(p.x, p.y, p.z);
             glMultMatrixf(value_ptr(rotations[i]));
-            visuals[i]->draw(renderer, node.radius, focus, wireframe);
+            visuals[i]->draw(renderer, node.radius, focus, wireframe, setup);
             glPopMatrix();
         }
 
@@ -1387,6 +1390,18 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             renderer.drawLinkedParticle(proxy, color, false, false, false, false, true);
             glPopMatrix();
         }
+    }
+
+    if (setup) {
+        // Keep the workplane preview clean: no selection rings, joint guides,
+        // collision proxies, emitter handles, diagnostics or picking targets.
+        targets = {};
+        glUseProgram(0);
+        glPopMatrix();
+        glMatrixMode(GL_PROJECTION);
+        glPopMatrix();
+        glPopAttrib();
+        return;
     }
 
     glUseProgram(0);
