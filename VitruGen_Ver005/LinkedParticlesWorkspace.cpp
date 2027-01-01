@@ -234,6 +234,9 @@ struct LinkedParticlesWorkspace::ProjectOperation {
 LinkedParticlesWorkspace::LinkedParticlesWorkspace() = default;
 
 void LinkedParticlesWorkspace::resetAssemblySession() {
+    behaviorIndex = creationMode = 0;
+    stateNameEdit = StateNameEdit::None;
+    poseDraft.clear();
     pending = PendingAction::None;
     status.clear();
     resetPose();
@@ -291,6 +294,7 @@ void LinkedParticlesWorkspace::shutdown() {
     operation.reset();
     visuals = {};
     naming.reset();
+    stateNameEdit = StateNameEdit::None;
     for (auto& node : nodes) { node.bundle.reset(); node.alternatives = {}; }
 }
 
@@ -303,7 +307,7 @@ void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, Worksp
         sandbox->update(frame.deltaTime);
         return;
     }
-    if (active() && page == Page::Idle) {
+    if (active() && page == Page::StatePreview) {
         if (aim.running && frame.deltaTime > 0) tickIdle(std::min(float(frame.deltaTime), .05f));
         return;
     }
@@ -348,11 +352,13 @@ bool LinkedParticlesWorkspace::handleProjectKey(unsigned char key) {
     if (action == TextEntryAction::Committed) {
         const auto id = naming.getNormalizedText();
         naming.reset();
-        beginProjectSave(id);
+        if (stateNameEdit != StateNameEdit::None) finishStateName(id);
+        else beginProjectSave(id);
     }
     else if (action == TextEntryAction::Cancelled) {
         naming.reset();
-        status = "Save cancelled";
+        status = stateNameEdit != StateNameEdit::None ? "State name cancelled" : "Save cancelled";
+        stateNameEdit = StateNameEdit::None;
     }
     else if (action == TextEntryAction::Rejected) status = naming.getStatusMessage();
     else status.clear();
@@ -690,7 +696,9 @@ int LinkedParticlesWorkspace::rowCount() const {
     if (arbiter->isWorkspaceConfiguration()) return ConfigurationRowCount;
     switch (page) {
     case Page::Cases: return 11;
-    case Page::Idle: return 12;
+    case Page::StateManager: return 11;
+    case Page::StatePose: return 12;
+    case Page::Tracking: return 11;
     case Page::Joint: return 4;
     case Page::Mesh: return 5;
     case Page::Configure: return 10;
@@ -719,6 +727,23 @@ bool LinkedParticlesWorkspace::available(int i) const {
     }
 
     const auto& node = nodes[selected];
+    if (page == Page::StateManager) {
+        if (i == 1) return behaviors.size() < vitru::maxBehaviors && nextBehaviorId < 1000000000;
+        if (i == 2 || i == 3) return behaviorIndex != 0;
+        return i != 6; // State transitions reserved.
+    }
+    if (page == Page::StatePose) {
+        if (i == 1 || i == 2) return selected != Master && node.offset.kind != JointKind3D::Fixed;
+        if (i >= 3 && i <= 8) {
+            if (!hasLinks()) return false;
+            const auto& def = visual(selected)->definitions[subIndex];
+            if (i >= 4 && i <= 6)
+                return def.jointType == vitru::SubLinkJointType::Revolute && def.axisLimits[i-4].enabled;
+            if (i == 7) return def.jointType == vitru::SubLinkJointType::Slide;
+            if (i == 8) return available(4) || available(5) || available(6) || available(7);
+        }
+        return true;
+    }
     if (page == Page::Skeleton) {
         if (i == ClearMeshRow) return visual(selected) != nullptr;
         if (i == ChildNodeRow) return node.hardpoint() || candidate >= 0;
@@ -767,6 +792,10 @@ void LinkedParticlesWorkspace::moveRow(int d) {
     do { row = (row + d + count) % count; } while (!available(row));
 }
 void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
+    if (page == Page::StatePose && pending == PendingAction::DiscardPose) {
+        pending = PendingAction::None;
+        poseDraft = behaviors[behaviorIndex].pose;
+    }
     if (pending == PendingAction::ReplaceDraft) {
         pending = PendingAction::None;
         arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
@@ -787,7 +816,17 @@ void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
     }
     else if (page != Page::Skeleton) {
         panel = true;
-        if (page == Page::Idle) {
+        if (page == Page::StatePose || page == Page::Tracking) {
+            if (page == Page::StatePose && poseDraft != behaviors[behaviorIndex].pose) {
+                pending = PendingAction::DiscardPose;
+                status = "Q again: discard pose draft    [11]: commit";
+                return;
+            }
+            row = page == Page::StatePose ? 4 : 5;
+            page = Page::StateManager;
+            applyPose(behaviorIndex);
+        }
+        else if (page == Page::StateManager) {
             resetPose();
             select(selected);
             row = BehaviorRow;
@@ -818,17 +857,197 @@ void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
     camera(s);
 }
 
-void LinkedParticlesWorkspace::adjustIdle(int d) {
+string LinkedParticlesWorkspace::stateLabel() const {
+    const auto& current = behaviors[behaviorIndex];
+    return "STATE_" + to_string(current.id) + " / " + current.name;
+}
+
+void LinkedParticlesWorkspace::finishStateName(string id) {
+    for (auto& c : id) c = char(std::toupper(static_cast<unsigned char>(c)));
+    const bool create = stateNameEdit == StateNameEdit::Create;
+    bool unique = vitru::validBehaviorName(id);
+    for (const auto& other : behaviors)
+        if (other.name == id && (create || other.id != behaviors[behaviorIndex].id)) unique = false;
+    if (!unique) {
+        naming.beginAssetName("STATE NAME", id, 24);
+        status = "Invalid or duplicate state name";
+        return;
+    }
+    stateNameEdit = StateNameEdit::None;
+    if (create) {
+        vitru::BehaviorState item;
+        item.id = nextBehaviorId++;
+        item.inheritIdle = creationMode == 0;
+        if (creationMode == 2) item.pose = resolvedPose(behaviorIndex);
+        item.tracking = behaviors[creationMode == 2 ? behaviorIndex : 0].tracking;
+        behaviors.push_back(std::move(item));
+        behaviorIndex = int(behaviors.size()) - 1;
+    }
+    behaviors[behaviorIndex].name = id;
+    markDraft();
+    row = 0;
+    applyPose(behaviorIndex);
+    status = (create ? "Created " : "Renamed ") + stateLabel();
+}
+
+void LinkedParticlesWorkspace::applyPose(int index, bool draftPose) {
+    resetPose();
+    const auto& pose = draftPose ? poseDraft : behaviors[index].pose;
+    vitru::BehaviorPose resolved;
+    if (behaviors[index].inheritIdle) resolved = behaviors.front().pose;
+    for (const auto& v : pose) resolved[v.first] = v.second;
+    states = jointPose(resolved);
+    for (int i = 0; i < nodeCount(); ++i) {
+        auto* v = visual(i);
+        if (!v || !nodes[i].enabled) continue;
+        for (const auto& def : v->definitions) {
+            auto& link = v->links[def.slotIndex].pose;
+            for (int k = 0; k < 4; ++k) {
+                auto it = resolved.find({i, int(def.slotIndex), k});
+                if (it == resolved.end()) continue;
+                if (k == 3) link.slide = it->second;
+                else component(link.rotationDegrees, k) = it->second;
+            }
+            link = vitru::clampSubLinkPreviewPose(def, link);
+        }
+    }
+}
+
+void LinkedParticlesWorkspace::startStatePreview() {
+    if (page != Page::StatePreview) previewFromTracking = page == Page::Tracking;
+    page = Page::StatePreview;
+    applyPose(behaviorIndex);
+    aim.yaw = aim.yawHold = angle(Chest, 1);
+    aim.pitch = aim.pitchHold = angle(Chest, 0);
+    aim.running = true;
+    panel = false;
+}
+
+void LinkedParticlesWorkspace::manageState(WorkspaceServices& s) {
     switch (row) {
-    case 1: idle.width = std::clamp(idle.width + d, 5, 60); break;
-    case 2: idle.height = std::clamp(idle.height + d, 5, 45); break;
-    case 3: idle.edge = std::clamp(idle.edge + d, 50, 100); break;
-    case 4: idle.delayMs = std::clamp(idle.delayMs + d * 50, 0, 2000); break;
-    case 5: idle.turnRate = std::clamp(idle.turnRate + d * 5, 5, 180); break;
-    case 6: idle.sway = std::clamp(idle.sway + d, 0, 5); break;
-    case 7: idle.period = std::clamp(idle.period + d, 2, 12); break;
-    case 8: idle.follow = !idle.follow; break;
-    case 9: idle.arm = (idle.arm + d + 4) % 4; break;
+    case 0: adjust(1, s); break;
+    case 1: case 2:
+        stateNameEdit = row == 1 ? StateNameEdit::Create : StateNameEdit::Rename;
+        naming.beginAssetName("STATE NAME", row == 1 ? string() : behaviors[behaviorIndex].name, 24);
+        break;
+    case 3:
+        if (pending != PendingAction::DeleteState) {
+            pending = PendingAction::DeleteState;
+            status = "E again: delete " + stateLabel() + "    Q: Cancel";
+            return;
+        }
+        pending = PendingAction::None;
+        behaviors.erase(behaviors.begin() + behaviorIndex);
+        behaviorIndex = row = 0;
+        applyPose(0);
+        markDraft();
+        break;
+    case 4:
+        page = Page::StatePose;
+        poseDraft = behaviors[behaviorIndex].pose;
+        poseParticle(selected);
+        break;
+    case 5: page = Page::Tracking; row = 0; break;
+    case 7: startStatePreview(); break;
+    case 8: case 9: saveAssembly(row == 9); break;
+    case 10: back(s); break;
+    }
+}
+
+bool LinkedParticlesWorkspace::hasLinks() const {
+    return visual(selected) && !visual(selected)->definitions.empty();
+}
+
+void LinkedParticlesWorkspace::poseParticle(int id) {
+    selected = id;
+    previewAxis = int(nodes[id].offset.axis);
+    row = subIndex = 0;
+    jogging = false;
+}
+
+void LinkedParticlesWorkspace::adjustPose(int d) {
+    const auto& joint = nodes[selected].offset;
+    if (row == 0) {
+        int id = selected;
+        do { id = (id + d + nodeCount()) % nodeCount(); } while (!nodes[id].enabled);
+        poseParticle(id);
+    }
+    else if (row == 1) {
+        adjustPreview(d);
+        if (!jogging && joint.kind == JointKind3D::Revolute) return;
+        auto& q = states[selected].atAxis(previewAxis, joint.axis);
+        q.position = q.target;
+        const int k = joint.kind == JointKind3D::Prismatic ? 3 : previewAxis;
+        poseDraft[{selected, -1, k}] = q.target;
+    }
+    else if (row >= 3 && row <= 7) {
+        const auto& model = *visual(selected);
+        if (row == 3) {
+            const int n = int(model.definitions.size());
+            subIndex = (subIndex + d + n) % n;
+            return;
+        }
+        const auto& def = model.definitions[subIndex];
+        auto& p = visual(selected)->links[def.slotIndex].pose;
+        const int k = row - 4;
+        if (k == 3) p.slide += d * .001f;
+        else component(p.rotationDegrees, k) += float(d);
+        p = vitru::clampSubLinkPreviewPose(def, p);
+        poseDraft[{selected, int(def.slotIndex), k}] = k == 3 ? p.slide : component(p.rotationDegrees, k);
+    }
+}
+
+void LinkedParticlesWorkspace::poseCommand(WorkspaceServices& s) {
+    const auto& joint = nodes[selected].offset;
+    if (row == 0 || row == 3) { adjustPose(1); return; }
+    if (row == 1) {
+        if (joint.kind == JointKind3D::Revolute) jogging = !jogging;
+        else adjustPose(1);
+        return;
+    }
+    if (row == 2) {
+        const int k = joint.kind == JointKind3D::Prismatic ? 3 : previewAxis;
+        poseDraft.erase({selected, -1, k});
+    }
+    else if (row >= 4 && row <= 8) {
+        const auto slot = int(visual(selected)->definitions[subIndex].slotIndex);
+        for (int k = 0; k < 4; ++k)
+            if (row == 8 || row == k + 4) poseDraft.erase({selected, slot, k});
+    }
+    else if (row == 9) {
+        if (pending != PendingAction::ResetPose) {
+            pending = PendingAction::ResetPose;
+            status = "E again: clear this pose's overrides    Q: Cancel";
+            return;
+        }
+        pending = PendingAction::None;
+        poseDraft.clear();
+    }
+    else if (row == 10) {
+        auto& current = behaviors[behaviorIndex];
+        current.pose = poseDraft;
+        current.tracking.authored = true;
+        markDraft();
+        status = "Pose committed to " + current.name + "    Save project to keep";
+        back(s);
+        return;
+    }
+    else if (row == 11) { back(s); return; }
+    applyPose(behaviorIndex, true);
+}
+
+void LinkedParticlesWorkspace::adjustIdle(int d) {
+    auto& idle = behaviors[behaviorIndex].tracking;
+    switch (row) {
+    case 0: idle.width = std::clamp(idle.width + d, 5, 60); break;
+    case 1: idle.height = std::clamp(idle.height + d, 5, 45); break;
+    case 2: idle.edge = std::clamp(idle.edge + d, 50, 100); break;
+    case 3: idle.delayMs = std::clamp(idle.delayMs + d * 50, 0, 2000); break;
+    case 4: idle.turnRate = std::clamp(idle.turnRate + d * 5, 5, 180); break;
+    case 5: idle.follow = !idle.follow; break;
+    case 6: idle.arm = (idle.arm + d + 4) % 4; break;
+    case 7: idle.sway = std::clamp(idle.sway + d, 0, 5); break;
+    case 8: idle.period = std::clamp(idle.period + d, 2, 12); break;
     default: return;
     }
     idle.authored = true;
@@ -852,6 +1071,7 @@ float3 LinkedParticlesWorkspace::sightAxis() const {
 }
 
 void LinkedParticlesWorkspace::tickIdle(float dt) {
+    const auto& idle = tracking();
     constexpr float rad = vgjoint::rad;
     aim.time += dt;
     aim.quiet += dt;
@@ -942,6 +1162,7 @@ void LinkedParticlesWorkspace::tickIdle(float dt) {
 }
 
 void LinkedParticlesWorkspace::drawReticle(int w, int h) const {
+    const auto& idle = tracking();
     const float rad = vgjoint::rad;
     float sx = tanf(idle.width * rad), sy = tanf(idle.height * rad);
     const float scale = .34f * std::min(w/sx, h/sy);
@@ -1289,7 +1510,16 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
         }
     }
     else if (page == Page::Cases) adjustCase(d);
-    else if (page == Page::Idle) adjustIdle(d);
+    else if (page == Page::StateManager) {
+        if (row == 0) {
+            const int n = int(behaviors.size());
+            behaviorIndex = (behaviorIndex + d + n) % n;
+            applyPose(behaviorIndex);
+        }
+        if (row == 1) creationMode = (creationMode + d + 3) % 3;
+    }
+    else if (page == Page::StatePose) adjustPose(d);
+    else if (page == Page::Tracking) adjustIdle(d);
     else if (page == Page::Skeleton) {
         auto& node = nodes[selected];
         if (row == RadiusRow || row == DisplayModeRow || row == CageRow) markDraft();
@@ -1350,7 +1580,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             }
             sandbox = std::move(test);
             if (s.camera) s.camera->resetParticleWorkspaceZoom();
-            resetPose();
+            applyPose(0);
             armed = picked = false;
             targets = {};
             panel = true;
@@ -1364,7 +1594,8 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             resetPose();
             damage = {};
             select(Chest);
-            page = Page::Idle;
+            page = Page::StateManager;
+            applyPose(behaviorIndex);
             panel = true;
             targets = {};
             camera(s);
@@ -1395,18 +1626,12 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); break;
         }
     }
-    else if (page == Page::Idle) {
-        if (row == 0) {
-            resetPose();
-            aim.running = true;
-            panel = false;
-        }
-        if (row == 10) {
-            idle.authored = true;
-            markDraft();
-            saveAssembly(true);
-        }
-        if (row == 11) back(s);
+    else if (page == Page::StateManager) manageState(s);
+    else if (page == Page::StatePose) poseCommand(s);
+    else if (page == Page::Tracking) {
+        if (row == 9) startStatePreview();
+        else if (row == 10) back(s);
+        else if (row == 5 || row == 6) adjustIdle(1);
     }
     else if (page == Page::Cases) {
         if (row == 1) loadRequested = true;
@@ -1507,7 +1732,10 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
         ((arbiter->isWorkspaceConfiguration() && (row == ZPositionRow || row == YPositionRow)) ||
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
                 page == Page::Cases ? row >= 3 && row <= 8 :
-                page == Page::Idle ? row >= 1 && row <= 7 :
+                page == Page::StateManager ? false :
+                page == Page::Tracking ? row <= 4 || row == 7 || row == 8 :
+                page == Page::StatePose ? (row == 1 && (jogging || nodes[selected].offset.kind == JointKind3D::Prismatic)) ||
+                    (row >= 4 && row <= 7) :
                 page == Page::Configure ? row >= 2 && row <= 7 :
                 (page == Page::Preview || page == Page::Diagnostics) ?
                     row == 1 && (jogging || nodes[selected].offset.kind == JointKind3D::Prismatic) :
@@ -1522,6 +1750,7 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
     if (active() && page == Page::Sandbox) {
         if (a == Action::Back) {
             sandbox.reset();
+            resetPose();
             if (s.camera) s.camera->resetParticleWorkspaceZoom();
             page = Page::Skeleton;
             panel = false;
@@ -1547,9 +1776,12 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         else return false; // Camera owns orbit and zoom.
         return true;
     }
-    if (active() && page == Page::Idle && aim.running) {
+    if (active() && page == Page::StatePreview && aim.running) {
+        const auto& idle = tracking();
         if (a == Action::Activate || a == Action::Back) {
-            resetPose();
+            page = previewFromTracking ? Page::Tracking : Page::StateManager;
+            row = previewFromTracking ? 9 : 7;
+            applyPose(behaviorIndex);
             panel = true;
         }
         else if (a == Action::Toggle) {
@@ -1573,8 +1805,7 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         }
         else if (a == Action::PointerDown && e.button == GLUT_LEFT_BUTTON) {
             const bool cockpit = aim.cockpit;
-            resetPose();
-            aim.running = true;
+            startStatePreview();
             aim.cockpit = cockpit;
         }
         return true;
@@ -1600,7 +1831,7 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
             }
             return true;
         }
-        if (armed && a == Action::PointerDown && e.button == GLUT_LEFT_BUTTON) {
+        if ((armed || page == Page::StatePose) && a == Action::PointerDown && e.button == GLUT_LEFT_BUTTON) {
             int best = -1;
             double dist = 1.e20;
             for (int i = 0; i < nodeCount(); i++) {
@@ -1611,7 +1842,11 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
                     dist = r; best = i;
                 }
             }
-            if (best >= 0) { select(best); camera(s); }
+            if (best >= 0) {
+                if (page == Page::StatePose) { poseParticle(best); panel = true; }
+                else select(best);
+                camera(s);
+            }
             return true;
         }
         return false;
@@ -1636,7 +1871,8 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     const bool dropping = active() && page == Page::Sandbox;
     const vec3 origin = dropping ? vec3(0) : vec3(0, height * box / 128.f, slice * box / 128.f);
     const bool setup = arbiter->isWorkspaceConfiguration();
-    const bool playing = dropping || (!setup && page == Page::Idle && aim.running);
+    const auto& idle = tracking();
+    const bool playing = dropping || (!setup && page == Page::StatePreview && aim.running);
     const bool cockpit = playing && aim.cockpit;
     // Layer 2 previews the authored assembly at its XY workplane placement.
     // Temporary articulation, uncommitted joint edits and test damage stay in Layer 3.
@@ -1839,7 +2075,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         marker(pivots[i], { 1,.85f,.12f }, 7);
     }
 
-    if ((page == Page::Preview || page == Page::SubLink || page == Page::Diagnostics) && usable(selected) && visual(selected)) {
+    if ((page == Page::StatePose || page == Page::Preview || page == Page::SubLink || page == Page::Diagnostics) && usable(selected) && visual(selected)) {
         const auto& model = *visual(selected);
         const float ratio = nodes[selected].radius / model.sourceRadius;
 
@@ -1990,6 +2226,18 @@ WorkspacePresentation LinkedParticlesWorkspace::buildLayer1Presentation() const 
 WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
     if (naming.isActive()) {
         auto p = vitru::grid3DSelectionPanel("LINKED_PARTICLES");
+        if (stateNameEdit != StateNameEdit::None) {
+            p.workspaceName = stateNameEdit == StateNameEdit::Create ? "CREATE STATE" : "RENAME STATE";
+            p.layerLabel = "FRAME / " + string(name()) + "    " + stateLabel();
+            auto& section = p.sections.front();
+            section.heading = "Behavior state name";
+            section.rows = { { "NAME", naming.getBuffer()+"_", true, true } };
+            p.statusLine = status.empty() ? "Unique name, up to 24 characters" : status;
+            p.statusTone = WorkspaceStatusTone::Caution;
+            p.footerLine1 = "Enter: Confirm    Esc: Cancel    Backspace: Erase";
+            p.footerLine2 = "Letters, digits, _ or -    Spaces become underscores";
+            return p;
+        }
         p.workspaceName = "SAVE LINKED_PARTICLE PROJECT";
         p.layerLabel = string("SKELETON: ") + name() + "   /   REST POSE";
         auto& section = p.sections.front();
@@ -2042,7 +2290,8 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         section("Asset Configuration:");
         add("MULTIBODY MESH / ARTICULATION", progress.multibody ? "READY" : "WIP");
         add("BEHAVIOR / FSM / ANIMATION", available(BehaviorRow) ?
-            (idle.authored ? "IDLE WIP" : "IDLE PREVIEW") : "NEEDS HEAD");
+            (behaviors.size() > 1 ? to_string(behaviors.size()) + " STATES" :
+                tracking().authored ? "IDLE WIP" : "IDLE PREVIEW") : "NEEDS HEAD");
         add("EQUIPMENT / WEAPON LOADOUT", "RESERVED");
         add("HUD / CAMERA / CONTROLS", "RESERVED");
         section("Simulation:");
@@ -2149,28 +2398,92 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             section("Projectile Analysis:");
             list.rows.push_back({ "[6]: FIRE PROJECTILE", "LOCKED", false, false });
         }
-        else if (page == Page::Idle) {
-            p.panelContextLine = string(name()) + " - IDLE / STATIONARY";
-            list.heading = nodes[Chest].revoluteAxes()[1].enabled ? "Upper chest yaw" :
-                !idle.follow ? "Chest Y off / root held" :
-                skeletonType() == vitru::LinkedSkeleton::FrameZ50 ? "Chest Y off / using root yaw" : "Chest Y off / fixed base";
-            add("PREVIEW IDLE");
+        else if (page == Page::StateManager) {
+            p.panelContextLine = string(name()) + " - FSM STATE MANAGER";
+            list.heading = "State management";
+            add("SELECT STATE", stateLabel());
+            const char* bases[] = { "INHERIT IDLE", "REST POSE", "COPY SELECTED" };
+            add("CREATE STATE", bases[creationMode]);
+            add("RENAME STATE", behaviorIndex ? "" : "LOCKED");
+            add("DELETE STATE", behaviorIndex ? "" : "LOCKED");
+            section("State configuration");
+            add("DEFAULT ARTICULATION", behaviors[behaviorIndex].inheritIdle ? "IDLE + OVERRIDES" : "REST + OVERRIDES");
+            add("BEHAVIOR / TRACKING");
+            add("STATE TRANSITIONS", "RESERVED");
+            add("PREVIEW STATE");
+            section("Project management");
+            add("SAVE LINKED_PARTICLE PROJECT");
+            add("SAVE PROJECT AS");
+            add("RETURN TO CONFIGURATION");
+            p.footerLine2 = "A/D: State or starting pose    E: Open    TAB: Hide    Q: Configuration";
+            if (status.empty()) hud.objectLine = stateLabel() + "    " + to_string(behaviors.size()) +
+                " state(s)" + (dirty ? "    * Unsaved" : "");
+        }
+        else if (page == Page::StatePose) {
+            const auto& n = nodes[selected];
+            const auto& joint = n.offset;
+            p.panelContextLine = "DEFAULT ARTICULATION / " + behaviors[behaviorIndex].name;
+            list.heading = "Particle configuration";
+            add("SELECT PARTICLE", n.name);
+            if (joint.kind == JointKind3D::Revolute && selected != Master) {
+                const auto& q = states[selected].atAxis(previewAxis, joint.axis);
+                add(string("REVOLUTE { ") + (jogging ? "" : "*") + axes[previewAxis] + " }",
+                    string(jogging ? "*" : "") + unitLabel(q.position, joint.kind));
+            }
+            else if (selected != Master && joint.kind == JointKind3D::Prismatic)
+                add("PRISMATIC", distanceLabel(states[selected].position));
+            else add("JOINT", "FIXED");
+            add("RESET SELECTED AXIS");
+            section("Sub-link configuration");
+            string id = "NONE";
+            vitru::SubLinkPreviewPose link{};
+            if (hasLinks()) {
+                const auto& def = visual(selected)->definitions[subIndex];
+                id = vitru::subLinkSlotName(def.slotIndex);
+                link = visual(selected)->links[def.slotIndex].pose;
+            }
+            add("SELECT SUB-LINK", id);
+            for (int k=0; k<3; ++k)
+                add(k == 0 ? "PITCH" : k == 1 ? "YAW" : "ROLL",
+                    available(4+k) ? reading(component(link.rotationDegrees,k)) + " DEG" : "NONE");
+            add("SLIDE", available(7) ? distanceLabel(link.slide) : "NONE");
+            add("RESET SELECTED SUB-LINK");
+            section("Pose management");
+            add("RESET STATE POSE");
+            add("COMMIT STATE POSE");
+            add("RETURN TO STATE MANAGER");
+            p.footerLine1 = jogging ? "A/D: Jog    E or Q: Finish jog" :
+                "A/D: Change    E: Jog axis / reset link field / activate    TAB then LMB: Pick";
+            p.footerLine2 = "Reset returns to " + string(behaviors[behaviorIndex].inheritIdle ? "IDLE" : "mechanical rest") +
+                "    [11]: Commit    Q: Back";
+            if (status.empty()) hud.objectLine = stateLabel() + "    " + n.name +
+                (poseDraft != behaviors[behaviorIndex].pose ? "    * Draft" : "");
+            hud.helpLine = panel ? p.footerLine1 : "LMB: Pick particle    TAB: Show panel    Q: Back";
+        }
+        else if (page == Page::Tracking || page == Page::StatePreview) {
+            const auto& idle = tracking();
+            p.panelContextLine = "BEHAVIOR / TRACKING / " + behaviors[behaviorIndex].name;
+            list.heading = "Targeting envelope";
             add("HORIZONTAL", to_string(idle.width) + " DEG");
             add("VERTICAL", to_string(idle.height) + " DEG");
-            add("EDGE", to_string(idle.edge) + "%");
+            add("EDGE THRESHOLD", to_string(idle.edge) + "%");
+            section("Body orientation");
             add("ALIGN DELAY", to_string(idle.delayMs) + " MS");
             add("ROOT TURN", to_string(idle.turnRate) + " DEG/S");
-            section("Idle animation and tracking");
-            add("CHEST SWAY", to_string(idle.sway) + " DEG");
-            add("PERIOD", to_string(idle.period) + " S");
             add("LOWER BODY FOLLOW", idle.follow ? "ON" : "OFF");
             static const char* arms[] = { "OFF", "RIGHT", "LEFT", "BOTH" };
             add("ARM TRACKING", arms[idle.arm]);
-            add("SAVE PROJECT AS");
-            add("CONFIGURATION");
+            section("Procedural animation");
+            add("CHEST SWAY", to_string(idle.sway) + " DEG");
+            add("SWAY PERIOD", to_string(idle.period) + " S");
+            add("PREVIEW STATE");
+            add("RETURN TO STATE MANAGER");
             p.footerLine2 = "Preview: Mouse aim   TAB: Cockpit   LMB: Reset   Q: Stop";
+            if (status.empty()) hud.objectLine = stateLabel() +
+                (nodes[Chest].revoluteAxes()[1].enabled ? "    Upper chest yaw" :
+                    idle.follow && !isPlatform(Base) ? "    Chest Y off / root yaw" : "    Chest Y off / root held");
             if (aim.running) {
-                hud.contextLine = aim.cockpit ? "IDLE / COCKPIT" : "IDLE / OBSERVER";
+                hud.contextLine = "SUB-LAYER_14    " + stateLabel() + (aim.cockpit ? " / COCKPIT" : " / OBSERVER");
                 hud.objectLine = "ROOT " + to_string(int(round(aim.heading))) + "   CHEST Y " +
                     to_string(int(round(angle(Chest,1)))) + "   CHEST X " + to_string(int(round(angle(Chest,0))));
                 const float y = (aim.yaw-aim.heading)*vgjoint::rad, x = aim.pitch*vgjoint::rad;

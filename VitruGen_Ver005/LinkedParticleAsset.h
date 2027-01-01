@@ -51,6 +51,20 @@ namespace vitru {
         int arm = 0; // off, right, left, both
     };
 
+    // Node, sub-link slot (-1 for the body joint), axis (XYZ or slide).
+    // Body angles use radians, sub-link angles degrees, slides use grid units.
+    using PoseChannel = std::array<int, 3>;
+    using BehaviorPose = std::map<PoseChannel, float>;
+    struct BehaviorState {
+        int id = 0;
+        std::string name = "IDLE";
+        bool inheritIdle = false;
+        IdleSettings tracking;
+        BehaviorPose pose;
+    };
+    constexpr int maxBehaviors = 128;
+    bool validBehaviorName(const std::string& name);
+
     struct LinkedNode : KinematicParticle3D {
         LinkedNode(const char* label, int parentIndex, ParticleType3D type = ParticleType3D::Body,
             ParticleMotion3D motion = ParticleMotion3D::Kinematic);
@@ -106,7 +120,10 @@ namespace vitru {
         int nodeCount() const { return static_cast<int>(nodes.size()); }
         bool isPlatform(int id) const { return skeleton_ == LinkedSkeleton::MsTest && id == Base; }
 
-        IdleSettings idle;
+        std::vector<BehaviorState> behaviors{BehaviorState{}};
+        int nextBehaviorId = 1;
+        BehaviorPose resolvedPose(int index) const;
+        States jointPose(const BehaviorPose& pose) const;
         int slice = 0, height = 0;
         std::vector<LinkedNode> nodes;
 

@@ -66,7 +66,7 @@ struct LinkedSandbox {
         const int count = static_cast<int>(presets.size());
         preset = (environment % count + count) % count;
         halfBox = boxSize * .5;
-        const auto poses = asset.evaluate(make_float3(0.f), {});
+        const auto poses = asset.evaluate(make_float3(0.f), asset.jointPose(asset.behaviors.front().pose));
         double mass = 0;
         for (int i = 0; i < asset.nodeCount(); ++i) {
             const auto& node = asset.nodes[i];

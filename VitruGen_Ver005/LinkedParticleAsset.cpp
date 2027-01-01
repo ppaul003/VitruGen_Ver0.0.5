@@ -3,6 +3,7 @@
 #include "JsonValue.h"
 #include "particleRotation.cuh"
 #include <cmath>
+#include <set>
 #include <fstream>
 #include <algorithm>
 #include <chrono>
@@ -212,6 +213,38 @@ namespace vitru {
         };
     }
 
+    bool validBehaviorName(const string& name) {
+        return !name.empty() && name.size() <= 24 &&
+            name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == string::npos;
+    }
+
+    BehaviorPose LinkedParticleAsset::resolvedPose(int index) const {
+        const auto& state = behaviors.at(index);
+        BehaviorPose out;
+        if (state.inheritIdle) out = behaviors.front().pose;
+        for (auto& item : state.pose) out[item.first] = item.second;
+        return out;
+    }
+
+    LinkedParticleAsset::States LinkedParticleAsset::jointPose(const BehaviorPose& pose) const {
+        States result{};
+        for (const auto& item : pose) {
+            const auto& key = item.first;
+            const int i = key[0], k = key[2];
+            if (key[1] != -1 || i == Master || !nodes[i].enabled) continue;
+            const auto& joint = nodes[i].offset;
+            if (joint.kind == JointKind3D::Revolute && k < 3) {
+                const auto axis = nodes[i].revoluteAxes()[k];
+                if (!axis.enabled) continue;
+                auto& q = result[i].atAxis(k, joint.axis);
+                q.position = q.target = std::clamp(item.second, axis.lower, axis.upper);
+            }
+            if (joint.kind == JointKind3D::Prismatic && k == 3)
+                result[i].position = result[i].target = vgjoint::limit(joint, item.second);
+        }
+        return result;
+    }
+
     LinkedProgress linkedProgress(const LinkedParticleAsset& asset) {
         LinkedProgress result;
         result.multibody = !asset.nodes.empty() && std::all_of(asset.nodes.begin(), asset.nodes.end(),
@@ -293,6 +326,19 @@ namespace vitru {
             auto a = J::array();
             for (auto n : { v.x,v.y,v.z }) a.push(num(n));
             return a;
+        }
+        J encodeTracking(const IdleSettings& cfg) {
+            J out = J::object();
+            out["width"] = num(cfg.width);
+            out["height"] = num(cfg.height);
+            out["edge"] = num(cfg.edge);
+            out["delayMs"] = num(cfg.delayMs);
+            out["turnRate"] = num(cfg.turnRate);
+            out["sway"] = num(cfg.sway);
+            out["period"] = num(cfg.period);
+            out["arm"] = num(cfg.arm);
+            out["follow"] = J(cfg.follow);
+            return out;
         }
         J encode(const Rig& a) {
             J root = J::object(), list = J::array();
@@ -378,19 +424,29 @@ namespace vitru {
                 }
                 list.push(move(v));
             }
-            if (a.idle.authored) {
-                const auto& cfg = a.idle;
-                J idle = J::object();
-                idle["width"] = num(cfg.width);
-                idle["height"] = num(cfg.height);
-                idle["edge"] = num(cfg.edge);
-                idle["delayMs"] = num(cfg.delayMs);
-                idle["turnRate"] = num(cfg.turnRate);
-                idle["sway"] = num(cfg.sway);
-                idle["period"] = num(cfg.period);
-                idle["arm"] = num(cfg.arm);
-                idle["follow"] = J(cfg.follow);
-                root["idle"] = move(idle);
+            if (a.nextBehaviorId > 1 || !a.behaviors.front().pose.empty()) {
+                root["version"] = num(4);
+                root["nextBehaviorId"] = num(a.nextBehaviorId);
+                J table = J::array();
+                for (const auto& state : a.behaviors) {
+                    J entry = J::object(), values = J::array();
+                    entry["id"] = num(state.id);
+                    entry["name"] = J(state.name);
+                    entry["inheritIdle"] = J(state.inheritIdle);
+                    entry["tracking"] = encodeTracking(state.tracking);
+                    for (const auto& item : state.pose) {
+                        J channel = J::array();
+                        for (int k : item.first) channel.push(num(k));
+                        channel.push(num(item.second));
+                        values.push(move(channel));
+                    }
+                    entry["pose"] = move(values);
+                    table.push(move(entry));
+                }
+                root["behaviors"] = move(table);
+            }
+            else if (a.behaviors.front().tracking.authored) {
+                root["idle"] = encodeTracking(a.behaviors.front().tracking);
                 root["version"] = num(3);
             }
             root["nodes"] = std::move(list);
@@ -439,11 +495,11 @@ namespace vitru {
         J header(const fs::path& dir) {
             checkPath(dir);
             checkPath(dir / "manifest.json");
-            auto data = bytes(dir / "manifest.json", 1024 * 1024);
+            auto data = bytes(dir / "manifest.json", 8 * 1024 * 1024);
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
             check(parsed.success && str(root, "schema") == "anaheim.vitrugen.linked-particle" &&
-                integer(root, "version", 1, 3) >= 1, "Unsupported VLPA");
+                integer(root, "version", 1, 4) >= 1, "Unsupported VLPA");
             const auto kind = str(root, "skeleton");
             check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
             return root;
@@ -452,10 +508,8 @@ namespace vitru {
             const auto root = header(dir);
             const auto kind = str(root, "skeleton");
             Rig a(kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest);
-            const int version = integer(root, "version", 1, 3);
-            if (const auto* idle = root.find("idle")) {
-                check(version == 3, "Invalid IDLE version");
-                auto& cfg = a.idle;
+            const int version = integer(root, "version", 1, 4);
+            auto readTracking = [](const J* idle, IdleSettings& cfg) {
                 cfg.width = integer(*idle, "width", 5, 60);
                 cfg.height = integer(*idle, "height", 5, 45);
                 cfg.edge = integer(*idle, "edge", 50, 100);
@@ -466,6 +520,46 @@ namespace vitru {
                 cfg.arm = integer(*idle, "arm", 0, 3);
                 cfg.follow = flag(*idle, "follow");
                 cfg.authored = true;
+            };
+            if (version == 4) {
+                const auto& states = get(root, "behaviors");
+                check(states.isArray() && !states.arrayItems().empty() &&
+                    states.arrayItems().size() <= maxBehaviors && !root.find("idle"), "Invalid behavior table");
+                a.nextBehaviorId = integer(root, "nextBehaviorId", 1, 1000000000);
+                a.behaviors.clear();
+                set<int> ids;
+                set<string> names;
+                for (const auto& entry : states.arrayItems()) {
+                    BehaviorState state;
+                    state.id = integer(entry, "id", 0, a.nextBehaviorId - 1);
+                    state.name = str(entry, "name");
+                    state.inheritIdle = flag(entry, "inheritIdle");
+                    check(validBehaviorName(state.name) && ids.insert(state.id).second &&
+                        names.insert(state.name).second, "Invalid or duplicate state");
+                    check(!a.behaviors.empty() || (state.id == 0 && state.name == "IDLE" &&
+                        !state.inheritIdle), "Missing IDLE root");
+                    readTracking(&get(entry, "tracking"), state.tracking);
+                    const auto& pose = get(entry, "pose");
+                    check(pose.isArray(), "Invalid pose");
+                    for (const auto& item : pose.arrayItems()) {
+                        check(item.isArray() && item.arrayItems().size() == 4, "Invalid pose channel");
+                        const auto& fields = item.arrayItems();
+                        PoseChannel key{};
+                        for (int k = 0; k < 3; ++k) {
+                            const auto v = number(fields[k], k == 1 ? -1 : 0,
+                                k == 0 ? a.nodeCount()-1 : k == 1 ? int(kSubLinkSlotCount)-1 : 3);
+                            check(std::floor(v) == v, "Invalid pose index");
+                            key[k] = int(v);
+                        }
+                        check(state.pose.emplace(key, float(number(fields[3], -1.e5, 1.e5))).second,
+                            "Duplicate pose channel");
+                    }
+                    a.behaviors.push_back(move(state));
+                }
+            }
+            else if (const auto* idle = root.find("idle")) {
+                check(version == 3, "Invalid IDLE version");
+                readTracking(idle, a.behaviors.front().tracking);
             }
             a.slice = integer(root, "slice", -63, 63);
             a.height = integer(root, "height", -63, 63);
@@ -522,7 +616,7 @@ namespace vitru {
                     n.bundle = snapshot(dir / path);
                 }
                 if (const auto* cases = v.find("cases")) {
-                    check(version == 3 && n.hardpoint() && cases->isArray() &&
+                    check(version >= 3 && n.hardpoint() && cases->isArray() &&
                         cases->arrayItems().size() <= handCases, "Invalid hardpoint cases");
                     bool found[handCases]{};
                     for (const auto& item : cases->arrayItems()) {

@@ -40,12 +40,12 @@ public:
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, Idle, Sandbox };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, StateManager, StatePose, Tracking, Transitions, StatePreview, Sandbox };
     enum ConfigurationRow {
         ZPositionRow, YPositionRow, SaveProjectRow, ClearAssetRow, MultibodyRow,
         BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
     };
-    enum class PendingAction { None, ReplaceDraft, Clear };
+    enum class PendingAction { None, ReplaceDraft, Clear, DeleteState, ResetPose, DiscardPose };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -64,6 +64,21 @@ private:
     int shownSlot(int id) const;
     Visual* visual(int id) const;
     void adjustCase(int d);
+    enum class StateNameEdit { None, Create, Rename };
+    StateNameEdit stateNameEdit = StateNameEdit::None;
+    int behaviorIndex = 0, creationMode = 0;
+    bool previewFromTracking = false;
+    vitru::BehaviorPose poseDraft;
+    const vitru::IdleSettings& tracking() const { return behaviors[behaviorIndex].tracking; }
+    std::string stateLabel() const;
+    void finishStateName(std::string id);
+    void applyPose(int index, bool draftPose = false);
+    void startStatePreview();
+    void manageState(WorkspaceServices&);
+    void poseCommand(WorkspaceServices&);
+    void adjustPose(int d);
+    void poseParticle(int id);
+    bool hasLinks() const;
     void adjustIdle(int d);
     struct IdlePreview {
         bool running = false, yawTrack = false, pitchTrack = false, haveMouse = false;
