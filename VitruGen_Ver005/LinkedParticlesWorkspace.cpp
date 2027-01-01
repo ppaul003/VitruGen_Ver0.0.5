@@ -1531,13 +1531,16 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         }
         else if (a == Action::Toggle) panel = !panel;
         else if (a == Action::Previous || a == Action::Next) {
-            if (panel) row = row == 0 ? 4 : 0;
+            if (panel) row = 1 - row; // Skip all four locked commands.
+        }
+        else if (a == Action::Option0) {
+            sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro, sandbox->preset);
         }
         else if (a == Action::Activate || a == Action::Decrease || a == Action::Increase) {
-            if (panel && row == 4) {
-                // Restart both experiments from exactly the same rest pose.
-                sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro);
-                row = 0;
+            if (panel && row == 0) {
+                // Always compare presets from the same height, at rest and paused.
+                const int direction = a == Action::Decrease ? -1 : 1;
+                sandbox->spawn(*this, 2 * sandbox->halfBox, sandbox->gyro, sandbox->preset + direction);
             }
             else sandbox->running = !sandbox->running;
         }
@@ -1670,6 +1673,12 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         // Keep the origin clear of the fixed-width menu on narrower windows.
         const float shift = std::clamp(2.f * (s.viewport->mainPanelExtent() + 120.f) / w - 1.f, 0.f, .5f);
         glTranslatef(shift, 0, 0);
+    }
+    else if (dropping) {
+        // Leave the status banner clear throughout the drop, including at 720p.
+        const float inset = (std::min)(184.f / h, .35f);
+        glTranslatef(panel ? .30f : 0.f, -inset, 0);
+        glScalef(1.f - inset, 1.f - inset, 1.f);
     }
     else if (!setup && panel) glTranslatef(.30f, 0, 0);
     const float fov = renderer.getFOV();
@@ -2104,11 +2113,13 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             const string id = activeName.empty() ? "UNTITLED" : activeName;
             p.subLayerLabel = "SUB-LAYER_0 PANEL";
             p.panelContextLine = string(name()) + " - SANDBOX PREVIEW";
-            p.footerLine1 = "W/S: Select    A/D or E: Toggle    TAB: Hide    Q: Back";
-            p.footerLine2 = "Gyro change resets drop    Green dots: Floor contacts";
+            p.footerLine1 = "W/S: Select    A/D or E: Change    0: Gyro    TAB: Hide    Q: Back";
+            p.footerLine2 = "Gravity or gyro change resets drop    Green dots: Floor contacts";
             hud.titleLine = "LAYER 3 -> GRID_3D MODE SIMULATION";
             hud.contextLine = string("MODE: LINKED_PARTICLES / ") + name() + "   SUB-LAYER_0";
-            hud.helpLine = "Orbit / zoom    E: Toggle    TAB: Panel    Q: Exit preview";
+            hud.helpLine = panel && row == 0 ?
+                "A/D or E: Gravity    0: Gyro    TAB: Panel    Q: Exit preview" :
+                "E: Pause / run    0: Gyro    TAB: Panel    Q: Exit preview";
             const string mode = test.running ? "RUN" : "PAUSE";
             string touching;
             int count = 0;
@@ -2118,20 +2129,25 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             }
             if (count > 2) touching += " ...";
             hud.objectLine = id + "    " + mode + "    " + reading(test.time) + " s    " +
-                (count ? "CONTACT " + to_string(count) : "AIRBORNE") +
-                "    TILT " + reading(test.tilt()) + " DEG";
-            list.heading = "Sandbox preview";
-            list.rows.push_back({ "[1]: SIMULATION", mode, true, row == 0 });
+                (count ? "CONTACT " + to_string(count) : "AIRBORNE");
+            const string gravityName = test.gravity().name;
+            const double scale = test.metersPerUnit;
+            hud.inlineDetails = {
+                gravityName + "    /    +Z forward    /    " + reading(scale) + " m per unit",
+                "Floor gap: " + reading(scale * test.gap) + " m    Vertical speed: " +
+                    reading(scale * test.velocity.y) + " m/s",
+                string("Floor: ") + (count ? touching : "NO CONTACT"),
+                "Body tilt: " + reading(test.tilt()) + " deg    COM/MASTER gyro: " + (test.gyro ? "ON" : "OFF")
+            };
+
+            list.heading = "Sandbox Settings:";
+            list.rows.push_back({ "[1]: GRAVITY", gravityName, true, row == 0 });
+            list.rows.push_back({ "[2]: SIMULATION", mode, true, row == 1 });
             section("Enter === " + id + " ===");
-            for (string label : {"[2]: FPS MODE", "[3]: TPS MODE", "[4]: RTS MODE"})
+            for (string label : {"[3]: FPS MODE", "[4]: TPS MODE", "[5]: RTS MODE"})
                 list.rows.push_back({ label, "LOCKED", false, false });
-            section("Stabilization");
-            list.rows.push_back({ "[5]: COM/MASTER GYRO", test.gyro ? "ON" : "OFF", true, row == 4 });
-            section("Drop test   /   +Z forward   /   Earth   /   100 m per unit");
-            list.rows.push_back({ "FLOOR GAP (m)", reading(100 * test.gap), false, false });
-            list.rows.push_back({ "VERTICAL SPEED (m/s)", reading(100 * test.velocity.y), false, false });
-            list.rows.push_back({ "FLOOR", count ? touching : "NO CONTACT", false, false });
-            list.rows.push_back({ "BODY TILT (deg)", reading(test.tilt()), false, false });
+            section("Projectile Analysis:");
+            list.rows.push_back({ "[6]: FIRE PROJECTILE", "LOCKED", false, false });
         }
         else if (page == Page::Idle) {
             p.panelContextLine = string(name()) + " - IDLE / STATIONARY";

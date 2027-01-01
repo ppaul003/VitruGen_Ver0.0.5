@@ -636,6 +636,11 @@ void ViewPort::drawPresentationSections(const WorkspacePresentation& presentatio
 	}
 }
 
+namespace {
+int bitmapWidth(const string& text, void* font);
+string fitModalText(const string& text, float width, void* font);
+}
+
 void ViewPort::drawRuntimeStatusPanel(const WorkspaceRuntimeStatus& status) {
 	if (!status.visible) return;
 
@@ -700,6 +705,33 @@ void ViewPort::drawRuntimeStatusPanel(const WorkspaceRuntimeStatus& status) {
 	glEnd();
 
 	// ---------------------------------------------------------
+	// Paired status columns share the normal top-left panel, even on wide displays.
+	// Shrink individual lines before clipping them on smaller windows.
+	if (!status.inlineDetails.front().empty()) {
+		const float split = panelLeft + .56f * (panelRight - panelLeft);
+		glColor4f(.55f, .70f, .80f, .48f);
+		glBegin(GL_LINES);
+		glVertex2f(split, panelTop + 16);
+		glVertex2f(split, panelBottom - 16);
+		glEnd();
+
+		auto line = [&](float x, float y, float width, const string& text) {
+			void* font = bitmapWidth(text, GLUT_BITMAP_HELVETICA_18) <= width ?
+				GLUT_BITMAP_HELVETICA_18 : GLUT_BITMAP_HELVETICA_12;
+			drawText2D(x, y, fitModalText(text, width, font).c_str(), font);
+		};
+		const string* mainLines[] = { &status.titleLine, &status.contextLine,
+			&status.objectLine, &status.helpLine };
+		for (int i = 0; i < 4; ++i) {
+			const float y = 52.f + 28.f * i;
+			glColor3f(.85f, .95f, 1.f);
+			line(panelLeft + 16, y, split - panelLeft - 32, *mainLines[i]);
+			if (i == 0) glColor3f(.45f, 1.f, .72f);
+			line(split + 16, y, panelRight - split - 32, status.inlineDetails[i]);
+		}
+		return;
+	}
+
 	// Auxiliary background.
 	// ---------------------------------------------------------
 	if (status.auxiliaryVisible) {

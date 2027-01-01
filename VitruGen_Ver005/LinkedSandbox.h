@@ -10,13 +10,19 @@
 namespace vitru {
 
 // Rest-pose compound body. No editor state, self contacts or persistent changes.
-// All positions are in grid units. The preview uses 100 m/unit and Earth gravity.
+// All positions are in grid units. Gravity presets use m/s^2.
 struct LinkedSandbox {
     using V = glm::dvec3;
     using M = glm::dmat3;
     using Q = glm::dquat;
     static constexpr double step = 1.0 / 480.0;
-    static constexpr double gravity = 9.80665 / 100.0;
+    static constexpr double metersPerUnit = 100.0;
+    struct Gravity { const char* name; double acceleration; };
+    static constexpr std::array<Gravity, 4> presets{{
+        { "EARTH-G", 9.80665 }, { "MOON-G", 1.62 }, { "MARS-G", 3.71 }, { "ZERO-G", 0.0 }
+    }};
+    int preset = 0;
+    const Gravity& gravity() const { return presets[preset]; }
     static constexpr double skin = 1.e-6;
 
     struct Part {
@@ -54,9 +60,11 @@ struct LinkedSandbox {
 
     static V vectorOf(float3 p) { return V(p.x, p.y, p.z); }
 
-    bool spawn(const LinkedParticleAsset& asset, double boxSize, bool stabilize = true) {
+    bool spawn(const LinkedParticleAsset& asset, double boxSize, bool stabilize = true, int environment = 0) {
         *this = LinkedSandbox{};
         gyro = stabilize;
+        const int count = static_cast<int>(presets.size());
+        preset = (environment % count + count) % count;
         halfBox = boxSize * .5;
         const auto poses = asset.evaluate(make_float3(0.f), {});
         double mass = 0;
@@ -167,7 +175,7 @@ struct LinkedSandbox {
         while (remainder + 1.e-12 >= step) {
             remainder -= step;
             time += step;
-            velocity.y -= gravity * step;
+            velocity.y -= gravity().acceleration * step / metersPerUnit;
             center += step * velocity;
             const M R = glm::mat3_cast(rotation);
             const V spin = gyro ? V(0, invYaw * momentum.y, 0) :

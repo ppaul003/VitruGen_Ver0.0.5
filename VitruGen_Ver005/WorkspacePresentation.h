@@ -1,6 +1,7 @@
 #ifndef VITRUGEN_WORKSPACE_PRESENTATION_H
 #define VITRUGEN_WORKSPACE_PRESENTATION_H
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,9 @@ struct WorkspaceRuntimeStatus {
 
 	std::string auxiliaryReferenceLine;
 	std::string auxiliaryTargetLine;
+
+	// Optional second column within the standard status banner.
+	std::array<std::string, 4> inlineDetails{};
 
 };
 
