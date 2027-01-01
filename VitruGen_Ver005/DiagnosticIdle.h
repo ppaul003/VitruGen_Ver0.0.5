@@ -83,6 +83,7 @@ public:
 private:
 	enum class GlobalShellRow {
 		Domain,
+		UniformScale,
 		SimulationBox,
 		GlobalIllumination,
 		Configure

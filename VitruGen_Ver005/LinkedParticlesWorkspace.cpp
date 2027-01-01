@@ -1574,7 +1574,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
         }
         else if (row == SandboxRow) {
             auto test = std::make_unique<vitru::LinkedSandbox>();
-            if (!s.renderer || !test->spawn(*this, s.renderer->getSimBoxSize())) {
+            if (!s.renderer || !test->spawn(*this, s.renderer->getSimBoxSize(), true, 0, arbiter->sandboxScale())) {
                 status = "Check body mass and collision bounds against grid size";
                 return;
             }
@@ -1763,13 +1763,13 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
             if (panel) row = 1 - row; // Skip all four locked commands.
         }
         else if (a == Action::Option0) {
-            sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro, sandbox->preset);
+            sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro, sandbox->preset, sandbox->uniformScale);
         }
         else if (a == Action::Activate || a == Action::Decrease || a == Action::Increase) {
             if (panel && row == 0) {
                 // Always compare presets from the same height, at rest and paused.
                 const int direction = a == Action::Decrease ? -1 : 1;
-                sandbox->spawn(*this, 2 * sandbox->halfBox, sandbox->gyro, sandbox->preset + direction);
+                sandbox->spawn(*this, 2 * sandbox->halfBox, sandbox->gyro, sandbox->preset + direction, sandbox->uniformScale);
             }
             else sandbox->running = !sandbox->running;
         }
@@ -1964,14 +1964,17 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     glDepthMask(GL_TRUE);
 
     if (dropping) {
-        // Give the existing -Y box plane a visible local grid even at high zoom.
+        // Keep a world-space reference even when the orbit camera fits the scaled body.
         const float floorY = -box * .5f;
+        constexpr float meter = 1.f / float(vitru::LinkedSandbox::metersPerUnit);
         const float span = (std::min)(-floorY, 1.5f * float(sandbox->height));
+        const int ticks = int(span / meter);
         glDisable(GL_BLEND);
         glBegin(GL_LINES);
-        for (int i = -12; i <= 12; ++i) {
-            const float x = span * i / 12;
+        for (int i = -ticks; i <= ticks; ++i) {
+            const float x = meter * i;
             if (i == 0) glColor3f(.22f, .65f, .69f);
+            else if (i % 5 == 0) glColor3f(.22f, .42f, .49f);
             else glColor3f(.17f, .30f, .37f);
             glVertex3f(x, floorY, -span); glVertex3f(x, floorY, span);
             glVertex3f(-span, floorY, x); glVertex3f(span, floorY, x);
@@ -2000,12 +2003,15 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
 
         ParticleProxy3D proxy;
         proxy.position = make_float4(p.x, p.y, p.z, 1);
-        proxy.radius = node.radius;
+        const float meshScale = dropping ? float(sandbox->uniformScale) : 1.f;
+        proxy.radius = node.radius * meshScale;
 
         if (hasMesh) {
             glPushMatrix();
             glTranslatef(p.x, p.y, p.z);
             glMultMatrixf(value_ptr(rotations[i]));
+            // Centers already include instance scale. Scale local mesh, alignment and sub-links once.
+            if (dropping) glScalef(meshScale, meshScale, meshScale);
             const auto& c = node.alignment[shownSlot(i)];
             glTranslatef(c.position.x, c.position.y, c.position.z);
             glRotatef(c.degrees.z, 0, 0, 1);
@@ -2363,7 +2369,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             p.subLayerLabel = "SUB-LAYER_0 PANEL";
             p.panelContextLine = string(name()) + " - SANDBOX PREVIEW";
             p.footerLine1 = "W/S: Select    A/D or E: Change    0: Gyro    TAB: Hide    Q: Back";
-            p.footerLine2 = "Gravity or gyro change resets drop    Green dots: Floor contacts";
+            p.footerLine2 = "Gravity / gyro resets drop    1 m grid    Green dots: Contacts";
             hud.titleLine = "LAYER 3 -> GRID_3D MODE SIMULATION";
             hud.contextLine = string("MODE: LINKED_PARTICLES / ") + name() + "   SUB-LAYER_0";
             hud.helpLine = panel && row == 0 ?
@@ -2382,7 +2388,9 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             const string gravityName = test.gravity().name;
             const double scale = test.metersPerUnit;
             hud.inlineDetails = {
-                gravityName + "    /    +Z forward    /    " + reading(scale) + " m per unit",
+                gravityName + "  /  +Z  /  " + reading(scale) + " m per unit  /  " +
+                    (test.uniformScale == 1.0 ? "1.00" : reading(test.uniformScale)) +
+                    "x  /  H " + reading(scale * test.height) + " m",
                 "Floor gap: " + reading(scale * test.gap) + " m    Vertical speed: " +
                     reading(scale * test.velocity.y) + " m/s",
                 string("Floor: ") + (count ? touching : "NO CONTACT"),

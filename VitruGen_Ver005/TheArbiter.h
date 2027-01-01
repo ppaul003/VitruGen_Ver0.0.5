@@ -164,6 +164,10 @@ public:
 
 	const NavigationState& getNavigationState() const { return m_navigation; }
 
+	// Session setting for GRID_3D linked sandbox instances only.
+	void toggleSandboxScale() { m_scaledPreview = !m_scaledPreview; }
+	double sandboxScale() const { return m_scaledPreview ? 1.71 : 1.0; }
+
 	void requestEnterDomain(WorkspaceDomain domain);
 	void requestReturnToGlobalShell(WorkspaceDomain domain);
 	void requestEnterWorkspaceConfiguration(
@@ -190,6 +194,7 @@ public:
 	bool isActiveWorkspace() const;
 
 private:
+	bool m_scaledPreview = false;
 	NavigationState m_navigation;
 	NavigationRequest m_navigationRequest;
 };

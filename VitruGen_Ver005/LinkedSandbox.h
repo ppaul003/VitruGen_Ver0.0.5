@@ -60,8 +60,13 @@ struct LinkedSandbox {
 
     static V vectorOf(float3 p) { return V(p.x, p.y, p.z); }
 
-    bool spawn(const LinkedParticleAsset& asset, double boxSize, bool stabilize = true, int environment = 0) {
+    double uniformScale = 1.0;
+
+    bool spawn(const LinkedParticleAsset& asset, double boxSize, bool stabilize = true,
+        int environment = 0, double instanceScale = 1.0) {
         *this = LinkedSandbox{};
+        if (!(instanceScale > 0) || !std::isfinite(instanceScale)) return false;
+        uniformScale = instanceScale;
         gyro = stabilize;
         const int count = static_cast<int>(presets.size());
         preset = (environment % count + count) % count;
@@ -74,8 +79,10 @@ struct LinkedSandbox {
             const auto q = pose.orientation;
             const auto shape = node.collision(pose);
             if (!(node.mass > 0 && node.radius > 0)) return false;
-            parts.push_back({ vectorOf(pose.center), vectorOf(vgrotation::axes(shape, node.radius)),
-                glm::normalize(Q(q.w, q.x, q.y, q.z)), shape.kind, node.radius });
+            // Scale resolved geometry after the authoring minimum on collision axes.
+            parts.push_back({ uniformScale * vectorOf(pose.center),
+                uniformScale * vectorOf(vgrotation::axes(shape, node.radius)),
+                glm::normalize(Q(q.w, q.x, q.y, q.z)), shape.kind, uniformScale * node.radius });
             center += double(node.mass) * parts.back().offset;
             mass += node.mass;
         }
@@ -87,7 +94,9 @@ struct LinkedSandbox {
         for (int i = 0; i < asset.nodeCount(); ++i) {
             auto& part = parts[i];
             const auto& node = asset.nodes[i];
-            const V diag = vectorOf(vgrotation::inertia(node.collision(poses[i]), node.radius, node.mass));
+            // Mass stays fixed. The parallel-axis term below already uses scaled offsets.
+            const V diag = (uniformScale * uniformScale) *
+                vectorOf(vgrotation::inertia(node.collision(poses[i]), node.radius, node.mass));
             M local(0);
             for (int k = 0; k < 3; ++k) {
                 local[k][k] = diag[k];

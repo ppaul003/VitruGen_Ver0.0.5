@@ -523,6 +523,10 @@ DiagnosticIdle::buildPresentation() const {
 			item.label += "DOMAIN SELECTION";
 			item.value = selectedEnvironmentName();
 			break;
+		case GlobalShellRow::UniformScale:
+			item.label += "UNIFORM SCALING";
+			item.value = m_arbiter->sandboxScale() == 1.0 ? "1.00x" : "1.71x";
+			break;
 		case GlobalShellRow::SimulationBox:
 			item.label += "SIMULATION BOX SIZE";
 			item.value = to_string(m_requestedPreset.boxSize);
@@ -562,7 +566,9 @@ DiagnosticIdle::buildPresentation() const {
 	}
 	else if (!idleSelected()) {
 		presentation.statusTone = WorkspaceStatusTone::Ready;
-		presentation.statusLine = "READY: GLOBAL SHELL CONFIGURATION VALID.";
+		presentation.statusLine = selected == GlobalShellRow::UniformScale
+			? "LINKED_PARTICLES sandbox only. Assets unchanged."
+			: "READY: GLOBAL SHELL CONFIGURATION VALID.";
 	}
 	else if (selected == GlobalShellRow::GlobalIllumination) {
 		presentation.statusLine = "E: Edit light     Ring tilt: " + to_string(m_illumination.tiltDeg) + " DEG";
@@ -880,6 +886,14 @@ const vector<DiagnosticIdle::GlobalShellRow>& DiagnosticIdle::globalShellRows() 
 		Row::Configure
 	};
 
+	static const vector<Row> grid3D{
+		Row::Domain,
+		Row::UniformScale,
+		Row::Configure
+	};
+	if (m_arbiter && m_arbiter->getWorkspaceDomain() == TheArbiter::WorkspaceDomain::GRID_3D)
+		return grid3D;
+
 	static const vector<Row> standard{
 		Row::Domain,
 		Row::Configure
@@ -946,6 +960,10 @@ void DiagnosticIdle::adjustGlobalShellValue(int direction) {
 
 	case GlobalShellRow::Domain:
 		cycleEnvironment(direction);
+		break;
+
+	case GlobalShellRow::UniformScale:
+		m_arbiter->toggleSandboxScale();
 		break;
 
 	case GlobalShellRow::SimulationBox:
