@@ -35,7 +35,7 @@ namespace vitru {
     }
 
     struct Impact {
-        std::uint64_t id = 0; // issue in contact-resolution order, starting at one per entity
+        std::uint64_t id = 0; // issue in con tact-resolution order, starting at one per entity
         int node = -1;
         Component group = Component::None;
         double energyKJ = 0;

@@ -96,8 +96,66 @@ namespace vitru {
         // existing VSPA sub-links without adding any physical nodes.
     }
 
+    RevoluteAxes LinkedNode::revoluteAxes() const {
+        if (offset.kind != JointKind3D::Revolute) return {};
+        auto result = extraAxes;
+        result[offset.axis] = { true, offset.lower, offset.upper, drive.maxSpeed };
+        return result;
+    }
+
+    bool LinkedNode::setRevoluteAxes(const RevoluteAxes& config) {
+        for (uint k = 0; k < config.size(); ++k) {
+            if (!config[k].enabled) continue;
+            offset.kind = JointKind3D::Revolute;
+            offset.axis = k;
+            offset.lower = config[k].lower;
+            offset.upper = config[k].upper;
+            drive.maxSpeed = config[k].maxSpeed;
+            extraAxes = config;
+            extraAxes[k] = {};
+            return true;
+        }
+        return false;
+    }
+
+    ParticlePose3D LinkedNode::revolutePose(const ParticlePose3D& parentPose,
+        const LinkedJointState& state, float3* relativeOmega) const {
+        // Compose co-located hinges as parent * Rz * Ry * Rx * rest.
+        // Each rate contributes about its own transported axis in world space.
+        // Preserve the original one-axis path for templates and legacy projects.
+        if (!extraAxes[0].enabled && !extraAxes[1].enabled && !extraAxes[2].enabled) {
+            if (relativeOmega)
+                *relativeOmega = state.velocity * vgrotation::rotate(parentPose.orientation, vgjoint::direction(offset.axis));
+            return evaluate(parentPose, state.position);
+        }
+        const auto config = revoluteAxes();
+        auto frame = parentPose;
+        KinematicParticle3D hinge;
+        hinge.offset.kind = JointKind3D::Revolute;
+        hinge.offset.joint = offset.joint;
+        float3 omega{};
+        for (int k = 2; k >= 0; --k) {
+            if (!config[k].enabled) continue;
+            const auto& q = state.atAxis(k, offset.axis);
+            if (relativeOmega)
+                omega += q.velocity * vgrotation::rotate(frame.orientation, vgjoint::direction(k));
+            hinge.offset.axis = k;
+            hinge.offset.lower = config[k].lower;
+            hinge.offset.upper = config[k].upper;
+            frame = hinge.evaluate(frame, q.position);
+            hinge.offset.joint = {};
+        }
+        if (relativeOmega) *relativeOmega = omega;
+        // Apply the rest orientation and pivot-to-child offset exactly once.
+        hinge.offset.kind = JointKind3D::Fixed;
+        hinge.offset.restDegrees = offset.restDegrees;
+        hinge.offset.child = offset.child;
+        return hinge.evaluate(frame, 0.f);
+    }
+
     LinkedParticleAsset::Poses LinkedParticleAsset::evaluate(float3 origin,
-        const States& states, int editing, const ParticleJoint3D* draft) const {
+        const States& states, int editing, const ParticleJoint3D* draft, JointRates* relativeOmega) const {
+        if (relativeOmega) *relativeOmega = {};
 
         Poses poses{};
         poses[Master].center = poses[Master].pivot = origin;
@@ -109,7 +167,9 @@ namespace vitru {
                 poses[i] = copy.evaluate(poses[node.parent], 0.f);
             }
             else if (node.enabled) {
-                poses[i] = node.evaluate(poses[node.parent], states[i].position);
+                poses[i] = node.offset.kind == JointKind3D::Revolute
+                    ? node.revolutePose(poses[node.parent], states[i], relativeOmega ? &(*relativeOmega)[i] : nullptr)
+                    : node.evaluate(poses[node.parent], states[i].position);
             }
         }
         return poses;
@@ -118,9 +178,24 @@ namespace vitru {
     void LinkedParticleAsset::advance(States& states, float dt) const {
         for (int i = 1; i < nodeCount(); i++) {
             const auto& n = nodes[i];
-            if (n.enabled && n.motion == ParticleMotion3D::Kinematic)
-                vgactuator::advance(n.offset, n.drive, states[i], dt);
-            else states[i] = {};
+            if (!n.enabled || n.motion != ParticleMotion3D::Kinematic) {
+                states[i] = {};
+                continue;
+            }
+            vgactuator::advance(n.offset, n.drive, states[i], dt);
+            for (uint k = 0; k < n.extraAxes.size(); ++k) {
+                const auto& a = n.extraAxes[k];
+                auto& q = states[i].extra[k];
+                if (n.offset.kind != JointKind3D::Revolute || !a.enabled || k == n.offset.axis) {
+                    q = {};
+                    continue;
+                }
+                auto hinge = n.offset;
+                hinge.axis = k;
+                hinge.lower = a.lower;
+                hinge.upper = a.upper;
+                vgactuator::advance(hinge, ParticleActuator3D{ a.maxSpeed }, q, dt);
+            }
         }
     }
 
@@ -141,7 +216,7 @@ namespace vitru {
         LinkedProgress result;
         result.multibody = !asset.nodes.empty() && std::all_of(asset.nodes.begin(), asset.nodes.end(),
             [](const LinkedNode& node) { return node.enabled && node.bundle; });
-        // No serialized behavior, equipment or control definitions in version 1 yet.
+        // No serialized behavior, equipment or control definitions yet.
         return result;
     }
 
@@ -258,6 +333,23 @@ namespace vitru {
                 j["lower"] = num(o.lower);
                 j["upper"] = num(o.upper);
                 j["maxSpeed"] = num(n.drive.maxSpeed);
+                if (o.kind == JointKind3D::Revolute) {
+                    auto extra = J::array();
+                    for (uint k = 0; k < n.extraAxes.size(); ++k) {
+                        const auto& axis = n.extraAxes[k];
+                        if (!axis.enabled || k == o.axis) continue;
+                        auto item = J::object();
+                        item["axis"] = num(k);
+                        item["lower"] = num(axis.lower);
+                        item["upper"] = num(axis.upper);
+                        item["maxSpeed"] = num(axis.maxSpeed);
+                        extra.push(move(item));
+                    }
+                    if (!extra.arrayItems().empty()) {
+                        root["version"] = num(2);
+                        j["extraAxes"] = move(extra);
+                    }
+                }
                 v["joint"] = move(j);
                 list.push(move(v));
             }
@@ -311,7 +403,7 @@ namespace vitru {
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
             check(parsed.success && str(root, "schema") == "anaheim.vitrugen.linked-particle" &&
-                integer(root, "version", 1, 1) == 1, "Unsupported VLPA");
+                integer(root, "version", 1, 2) >= 1, "Unsupported VLPA");
             const auto kind = str(root, "skeleton");
             check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
             return root;
@@ -351,6 +443,20 @@ namespace vitru {
                 o.lower = float(number(get(j, "lower"), -extent, 0));
                 o.upper = float(number(get(j, "upper"), 0, extent));
                 n.drive.maxSpeed = float(number(get(j, "maxSpeed"), .000001, 1000));
+                if (const auto* extra = j.find("extraAxes")) {
+                    check(integer(root, "version", 1, 2) == 2 && o.kind == JointKind3D::Revolute &&
+                        extra->isArray() && !extra->arrayItems().empty() && extra->arrayItems().size() <= 2,
+                        "Invalid additional revolute axes");
+                    for (const auto& item : extra->arrayItems()) {
+                        const uint k = uint(integer(item, "axis", 0, 2));
+                        auto& axis = n.extraAxes[k];
+                        check(k != o.axis && !axis.enabled, "Duplicate revolute axis");
+                        axis.enabled = true;
+                        axis.lower = float(number(get(item, "lower"), -extent, 0));
+                        axis.upper = float(number(get(item, "upper"), 0, extent));
+                        axis.maxSpeed = float(number(get(item, "maxSpeed"), .000001, 1000));
+                    }
+                }
                 check(n.motion != ParticleMotion3D::Static || o.kind == JointKind3D::Fixed, "Platform must be fixed");
                 const fs::path path = str(v, "vspa");
                 if (!path.empty()) {

@@ -2345,7 +2345,7 @@ void EuclidRenderer::drawLocalCollisionShape(const ParticleShape3D& shape, float
     glColor3f(.15f, .95f, 1.f);
     glLineWidth(1.4f);
     const auto a = vgrotation::axes(shape, radius);
-    if (shape.kind == CollisionKind3D::Ellipsoid) {
+    if (shape.kind != CollisionKind3D::Capsule) {
         glScalef(a.x, a.y, a.z);
         glutWireSphere(1, 16, 12);
     }

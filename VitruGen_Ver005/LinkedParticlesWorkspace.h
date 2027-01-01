@@ -75,6 +75,9 @@ private:
     void openDiagnostics();
     void adjustDiagnostics(int direction);
     ParticleActuator3D draftDrive{};
+    vitru::RevoluteAxes draftAxes{};
+    int previewAxis = 0;
+    bool jogging = false;
     int axis = 0, subIndex = 0;
     std::string status;
     std::filesystem::path project;

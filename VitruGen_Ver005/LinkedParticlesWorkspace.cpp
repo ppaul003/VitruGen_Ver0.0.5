@@ -375,6 +375,7 @@ void LinkedParticlesWorkspace::clearMesh(int id) {
 
 void LinkedParticlesWorkspace::resetPose() {
     states = {};
+    jogging = false;
     for (auto& v : visuals) if (v) for (auto& link : v->links) link.pose = {};
 }
 
@@ -452,6 +453,8 @@ string LinkedParticlesWorkspace::childDirection(int id) const {
 
 void LinkedParticlesWorkspace::select(int id) {
     selected = id;
+    previewAxis = int(nodes[id].offset.axis);
+    jogging = false;
     candidate = 0;
     cycleChild(1);
     if (id == Master) candidate = skeletonType() == vitru::LinkedSkeleton::MsTest ? int(Base) : int(Z50Pelvis);
@@ -464,9 +467,11 @@ void LinkedParticlesWorkspace::select(int id) {
 void LinkedParticlesWorkspace::startEdit(int id) {
     if (id <= Master || id >= nodeCount() || !nodes[nodes[id].parent].enabled) return;
     selected = nodes[id].parent;
+    previewAxis = int(nodes[selected].offset.axis);
     candidate = id;
     draft = nodes[id].offset;
     draftDrive = nodes[id].drive;
+    draftAxes = nodes[id].revoluteAxes();
     page = Page::Joint;
     panel = true;
     row = 0;
@@ -508,6 +513,8 @@ bool LinkedParticlesWorkspace::available(int i) const {
     }
     else if (page == Page::Configure) {
         if (i == 0 && isPlatform(candidate)) return false;
+        if (i >= 2 && i <= 4 && draft.kind == JointKind3D::Revolute)
+            return draftAxes[draft.axis].enabled;
         if (i >= 1 && i <= 4) return draft.kind != JointKind3D::Fixed;
     }
     else if (page == Page::Physics) {
@@ -593,14 +600,21 @@ void LinkedParticlesWorkspace::adjustJoint(int d) {
         draft.upper = draft.kind == JointKind3D::Fixed ? 0.f : draft.kind == JointKind3D::Revolute ? 90.f * vgjoint::rad : .025f;
         draft.lower = -draft.upper;
         draftDrive.maxSpeed = draft.kind == JointKind3D::Prismatic ? .05f : 90.f * vgjoint::rad;
+        if (draft.kind == JointKind3D::Revolute &&
+            !draftAxes[0].enabled && !draftAxes[1].enabled && !draftAxes[2].enabled)
+            draftAxes[draft.axis].enabled = true;
     }
     else if (row == 1) draft.axis = (int(draft.axis) + d + 3) % 3;
     else if (row <= 4) {
         const bool rev = draft.kind == JointKind3D::Revolute;
         const float step = rev ? vgjoint::rad : .001f, extent = rev ? 180.f * step : 1.f;
-        if (row == 2) draft.lower = clamp(draft.lower + d * step, -extent, 0.f);
-        if (row == 3) draft.upper = clamp(draft.upper + d * step, 0.f, extent);
-        if (row == 4) draftDrive.maxSpeed = clamp(draftDrive.maxSpeed + d * step, step, extent * 2);
+        auto& a = draftAxes[draft.axis];
+        auto& lower = rev ? a.lower : draft.lower;
+        auto& upper = rev ? a.upper : draft.upper;
+        auto& speed = rev ? a.maxSpeed : draftDrive.maxSpeed;
+        if (row == 2) lower = clamp(lower + d * step, -extent, 0.f);
+        if (row == 3) upper = clamp(upper + d * step, 0.f, extent);
+        if (row == 4) speed = clamp(speed + d * step, step, extent * 2);
     }
     else if (row < 8) {
         auto& value = component(draft.restDegrees, row - 5);
@@ -634,9 +648,22 @@ void LinkedParticlesWorkspace::adjustPreview(int d) {
     }
 
     else if (row == 1) {
-        const auto& joint = nodes[selected].offset;
-        auto& target = states[selected].target;
-        target = vgjoint::limit(joint, target + d * (joint.kind == JointKind3D::Revolute ? vgjoint::rad : .001f));
+        const auto& node = nodes[selected];
+        const auto& joint = node.offset;
+        if (joint.kind == JointKind3D::Revolute) {
+            const auto config = node.revoluteAxes();
+            if (!jogging) {
+                do { previewAxis = (previewAxis + d + 3) % 3; } while (!config[previewAxis].enabled);
+                return;
+            }
+            const auto& a = config[previewAxis];
+            auto& q = states[selected].atAxis(previewAxis, joint.axis);
+            q.target = clamp(q.target + d * vgjoint::rad, a.lower, a.upper);
+        }
+        else {
+            auto& target = states[selected].target;
+            target = vgjoint::limit(joint, target + d * .001f);
+        }
     }
 
 }
@@ -752,6 +779,11 @@ bool LinkedParticlesWorkspace::submitImpact(int node, double energyKJ, std::uint
         if (damage.detached(i, skeletonType()) || damage.destroyed()) {
             states[i].target = states[i].position;
             states[i].velocity = 0;
+            for (auto& q : states[i].extra) {
+                q.target = q.position;
+                q.velocity = 0;
+            }
+            if (selected == i) jogging = false;
         }
     }
     if (!available(row)) row = 0;
@@ -936,11 +968,29 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     }
     else if (page == Page::Mesh && row == 4) back(s);
     else if (page == Page::Configure) {
-        if (row == 8) {
+        if (row == 1 && draft.kind == JointKind3D::Revolute) {
+            auto& enabled = draftAxes[draft.axis].enabled;
+            enabled = !enabled;
+        }
+        else if (row == 8) {
             auto& child = nodes[candidate];
+            if (draft.kind == JointKind3D::Revolute) {
+                if (!child.setRevoluteAxes(draftAxes)) {
+                    status = "Enable at least one axis with E or select FIXED";
+                    row = 1;
+                    return;
+                }
+                child.offset.joint = draft.joint;
+                child.offset.child = draft.child;
+                child.offset.restDegrees = draft.restDegrees;
+            }
+            else {
+                child.offset = draft;
+                child.drive = draftDrive;
+                child.extraAxes = {};
+            }
             markDraft();
-            child.offset = draft;
-            child.drive = draftDrive;
+            states[candidate] = {};
             child.enabled = true;
             select(candidate);
         }
@@ -950,8 +1000,11 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
         if (row == 0) axis = (axis + 1) % 4;
         if (row == 6) back(s);
     }
+    else if ((page == Page::Preview || page == Page::Diagnostics) && row == 1) {
+        if (nodes[selected].offset.kind == JointKind3D::Revolute) jogging = !jogging;
+        else states[selected] = {};
+    }
     else if (page == Page::Preview) {
-        if (row == 1) states[selected] = {};
         if (row == 2) { page = Page::SubLink; subIndex = 0; row = 0; }
         else if (row == 3) resetPose();
         else if (row == 4 || row == 5) saveAssembly(row == 4);
@@ -979,8 +1032,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
         else if (row == 8) back(s);
     }
     else if (page == Page::Diagnostics) {
-        if (row == 1) states[selected] = {};
-        else if (row == 5) peakKinetic = 0;
+        if (row == 5) peakKinetic = 0;
         else if (row == 6) back(s);
     }
     else if (page == Page::SubLink) {
@@ -999,7 +1051,8 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
         ((arbiter->isWorkspaceConfiguration() && (row == ZPositionRow || row == YPositionRow)) ||
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
                 page == Page::Configure ? row >= 2 && row <= 7 :
-                (page == Page::Preview || page == Page::Diagnostics) ? row == 1 :
+                (page == Page::Preview || page == Page::Diagnostics) ?
+                    row == 1 && (jogging || nodes[selected].offset.kind == JointKind3D::Prismatic) :
                 page == Page::Damage ? row == 1 || row == 7 :
                 page == Page::Physics ? row != 1 && row < 6 : page == Page::SubLink ? row >= 1 && row <= 4 : row < 3)));
 }
@@ -1010,6 +1063,11 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
     const auto a = e.action;
     if (a == Action::Previous || a == Action::Next || a == Action::Decrease || a == Action::Increase) pending = PendingAction::None;
     if (a == Action::Activate || a == Action::Increase || a == Action::Decrease || a == Action::Previous || a == Action::Next || a == Action::Back) status.clear();
+    if (jogging) {
+        if (a == Action::Previous || a == Action::Next) return true;
+        if (a == Action::Back) { jogging = false; return true; }
+        if (a == Action::Toggle) jogging = false;
+    }
     if (a == Action::Back) { back(s); return true; }
     if (active() && a == Action::Toggle && picked) { panel = !panel; return true; }
 
@@ -1114,6 +1172,13 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
 
+    // The editor always shows the active proxy, independent of saved display/cage flags.
+    auto showProxy = [&](int i) {
+        return !setup && ((page == Page::Physics && i == selected) ||
+            nodes[i].displayMode == DisplayMode::RenderAndCollision ||
+            nodes[i].displayMode == DisplayMode::Wireframe);
+    };
+
     for (int i = 0; i < nodeCount(); i++) {
         if (!visible[i]) continue;
         const auto& node = nodes[i];
@@ -1138,19 +1203,15 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             glPopMatrix();
         }
 
-        const auto shape = node.collision(poses[i]);
-        const bool show = !setup && node.displayMode == DisplayMode::RenderAndCollision;
-        const bool shaped = !setup && shape.kind != CollisionKind3D::Sphere;
-        renderer.drawLinkedParticle(proxy, color, focus, wireframe, !hasMesh, show && !shaped, false);
+        if (!hasMesh && !showProxy(i))
+            renderer.drawLinkedParticle(proxy, color, focus, wireframe, true, false, false);
 
-        if (!setup && (node.renderCage || (show && shaped))) {
+        if (!setup && node.renderCage) {
             glPushMatrix();
             glTranslatef(p.x, p.y, p.z);
             glMultMatrixf(glm::value_ptr(rotations[i]));
             proxy.position = make_float4(0, 0, 0, 1);
-            if (node.renderCage) renderer.drawLinkedParticle(proxy, color, false, false, false, false, true);
-
-            if (show && shaped) renderer.drawLocalCollisionShape(shape, node.radius);
+            renderer.drawLinkedParticle(proxy, color, false, false, false, false, true);
             glPopMatrix();
         }
     }
@@ -1213,7 +1274,15 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         const auto p = centers[i];
         const bool focus = !setup && picked && (editing ? page != Page::Joint && i == candidate : i == selected);
 
-        if (focus && visuals[i] && nodes[i].displayMode != DisplayMode::Wireframe) {
+        // Draw after all meshes so adjacent links cannot obscure the wireframe.
+        if (showProxy(i)) {
+            glPushMatrix();
+            glTranslatef(p.x, p.y, p.z);
+            glMultMatrixf(glm::value_ptr(rotations[i]));
+            renderer.drawLocalCollisionShape(nodes[i].collision(poses[i]), nodes[i].radius);
+            glPopMatrix();
+        }
+        else if (focus && visuals[i]) {
             // Camera-facing selection ring outside the proxy. It leaves the
             // shaded VSPA surface and the independent cage toggle intact.
             const vec3 right = normalize(vec3(model[0], model[4], model[8]));
@@ -1411,6 +1480,27 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
 
         if (!status.empty()) hud.objectLine = status;
 
+        auto addActuator = [&]() {
+            const auto& node = nodes[selected];
+            const auto kind = node.offset.kind;
+            add("PARTICLE", node.name);
+            if (kind == JointKind3D::Revolute) {
+                const auto& q = states[selected].atAxis(previewAxis, node.offset.axis);
+                add(string("REVOLUTE { ") + (jogging ? "" : "*") + axes[previewAxis] + " }",
+                    string(jogging ? "*" : "") + unitLabel(q.position, kind) + " / " + unitLabel(q.target, kind));
+                p.footerLine1 = jogging ? "A/D: Jog target    E or Q: Finish jog    W/S: Locked" :
+                    "W/S: Select    Row 2: A/D axis    E: Jog angle";
+                if (panel) hud.helpLine = p.footerLine1;
+            }
+            else {
+                const auto& q = states[selected];
+                if (kind == JointKind3D::Prismatic)
+                    p.footerLine1 = "W/S: Select    Row 2: A/D slide    E: Reset slide";
+                add(jointNames[int(kind)], kind == JointKind3D::Fixed ? "LOCKED" :
+                    unitLabel(q.position, kind) + " / " + unitLabel(q.target, kind));
+            }
+        };
+
         if (page == Page::Skeleton) {
             p.panelContextLine = string(name()) + " - SKELETON";
             list.heading = "Particle and connection";
@@ -1434,10 +1524,16 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             p.panelContextLine = string(name()) + " - JOINT CONFIGURATION";
             list.heading = std::string(nodes[selected].name) + " -> " + nodes[candidate].name;
             add("JOINT TYPE", jointNames[int(draft.kind)]);
-            add("LOCAL AXIS", axes[draft.axis]);
-            add("MIN", unitLabel(draft.lower, draft.kind));
-            add("MAX", unitLabel(draft.upper, draft.kind));
-            add("MAX SPEED / S", unitLabel(draftDrive.maxSpeed, draft.kind));
+            const bool rev = draft.kind == JointKind3D::Revolute;
+            const auto& a = draftAxes[draft.axis];
+            if (rev) {
+                add(string("LOCAL AXIS { ") + axes[draft.axis] + " } " + (a.enabled ? "[ENABLED]" : "[NONE]"));
+                p.footerLine2 = "Row 2: A/D axis    E: Enable / disable    Limits and speed per axis";
+            }
+            else add("LOCAL AXIS", axes[draft.axis]);
+            add("MIN", rev && !a.enabled ? "NONE" : unitLabel(rev ? a.lower : draft.lower, draft.kind));
+            add("MAX", rev && !a.enabled ? "NONE" : unitLabel(rev ? a.upper : draft.upper, draft.kind));
+            add("MAX SPEED / S", rev && !a.enabled ? "NONE" : unitLabel(rev ? a.maxSpeed : draftDrive.maxSpeed, draft.kind));
             section("Child rest orientation (degrees)");
             add("PITCH", to_string(int(draft.restDegrees.x)));
             add("YAW", to_string(int(draft.restDegrees.y)));
@@ -1462,12 +1558,8 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         }
         else if (page == Page::Preview) {
             p.panelContextLine = string(name()) + " - KINEMATIC PREVIEW";
-            const auto& node = nodes[selected];
-            const auto kind = node.offset.kind;
             list.heading = "Actuator";
-            add("PARTICLE", node.name);
-            const auto& state = states[selected];
-            add(jointNames[int(kind)], kind == JointKind3D::Fixed ? "LOCKED" : unitLabel(state.position, kind) + " / " + unitLabel(state.target, kind));
+            addActuator();
             add("SUB-LINKS / EMITTERS");
             add("RESET ALL");
             section("Save linked particle");
@@ -1480,23 +1572,19 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add("ENTITY COM AND ENERGY");
             add("COMPONENT DAMAGE / EVENTS", damage.destroyed() ? "UNIT LOST" :
                 damage.detached(selected, skeletonType()) ? "DETACHED" : "");
-            p.footerLine2 = "Current / target    E: Reset joint    VLPA saves rest pose";
+            p.footerLine2 = "Current / target    Row 4: Reset all    VLPA saves rest pose";
         }
         else if (page == Page::Damage) {
             damagePanel(p);
             return p;
         }
         else if (page == Page::Diagnostics) {
-            const auto& n = nodes[selected];
-            const auto kind = n.offset.kind;
-            const auto& joint = states[selected];
             const double scale = lengthScales[lengthPreset];
             const auto sample = sampleDiagnostics();
             p.panelContextLine = string(name()) + " - CENTER OF MASS AND ENERGY";
             list.heading = "Kinematic preview";
-            add("PARTICLE", n.name);
-            add(jointNames[int(kind)], kind == JointKind3D::Fixed ? "LOCKED" :
-                unitLabel(joint.position, kind) + " / " + unitLabel(joint.target, kind));
+            p.footerLine1 = "W/S: Select    A/D: Adjust    E: Activate    Q: Preview";
+            addActuator();
             add("METERS PER UNIT", reading(scale));
             add("GRAVITY FOR PE", gravityLabels[gravityPreset]);
             add("BASE MASS", !isPlatform(Base) || !nodes[Base].enabled ? "NO BASE" : includeBase ? "INCLUDED" : "EXCLUDED");
@@ -1524,7 +1612,6 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 section("Invalid rig or sample");
                 hud.objectLine = "MEASUREMENTS UNAVAILABLE";
             }
-            p.footerLine1 = "W/S: Select    A/D: Adjust or jog    E: Reset joint on row 2    Q: Preview";
             p.footerLine2 = "Cyan: physical COM    XYZ in world axes    Scale and gravity affect readings only";
             hud.helpLine = panel ? p.footerLine1 : "TAB: Show panel    RMB: Menu    Q: Preview";
         }

@@ -55,10 +55,13 @@ namespace vitru {
             if (!(n.mass > 0 && n.radius > 0) || !std::isfinite(n.mass) ||
                 !std::isfinite(n.radius) || n.offset.axis > 2 ||
                 !std::isfinite(states[i].velocity) || !std::isfinite(states[i].position)) return {};
+            for (const auto& q : states[i].extra)
+                if (!std::isfinite(q.velocity) || !std::isfinite(q.position)) return {};
         }
 
         // Evaluate near zero to avoid subtracting the workspace placement from small offsets.
-        const auto pose = rig.evaluate({}, states);
+        Rig::JointRates relativeOmega{};
+        const auto pose = rig.evaluate({}, states, -1, nullptr, &relativeOmega);
         EntitySample out;
         for (int i = 0; i < rig.nodeCount(); i++) {
             const auto& n = rig.nodes[i];
@@ -69,13 +72,13 @@ namespace vitru {
             if (i != Rig::Master) {
                 const auto& parent = out.links[n.parent];
                 const auto& frame = pose[n.parent];
-                const V axis = vec(vgrotation::rotate(frame.orientation, vgjoint::direction(n.offset.axis)));
-                const double rate = states[i].velocity;
                 const V pivot = scale * vec(p.pivot);
                 V pivotVelocity = parent.velocity + glm::cross(parent.omega, pivot - scale * vec(frame.center));
-                link.omega = parent.omega;
-                if (n.offset.kind == JointKind3D::Revolute) link.omega += axis * rate;
-                if (n.offset.kind == JointKind3D::Prismatic) pivotVelocity += axis * (scale * rate);
+                link.omega = parent.omega + vec(relativeOmega[i]);
+                if (n.offset.kind == JointKind3D::Prismatic) {
+                    const V axis = vec(vgrotation::rotate(frame.orientation, vgjoint::direction(n.offset.axis)));
+                    pivotVelocity += axis * (scale * states[i].velocity);
+                }
                 // Even a fixed child inherits motion when its parent turns.
                 link.velocity = pivotVelocity + glm::cross(link.omega, x - pivot);
             }

@@ -22,6 +22,24 @@ namespace vitru {
     enum class LinkedSkeleton { MsTest, FrameZ50 };
     const char* skeletonName(LinkedSkeleton skeleton);
     enum class LinkedDisplay { Render, RenderAndCollision, Wireframe, Count };
+    struct RevoluteAxis {
+        bool enabled = false;
+        float lower = -90.f * vgjoint::rad, upper = 90.f * vgjoint::rad;
+        float maxSpeed = 90.f * vgjoint::rad;
+    };
+    using RevoluteAxes = std::array<RevoluteAxis, 3>;
+
+    // The original scalar state drives the primary hinge or slider.
+    struct LinkedJointState : ParticleJointState3D {
+        std::array<ParticleJointState3D, 3> extra{};
+        ParticleJointState3D& atAxis(uint k, uint primary) {
+            return k == primary ? static_cast<ParticleJointState3D&>(*this) : extra[k];
+        }
+        const ParticleJointState3D& atAxis(uint k, uint primary) const {
+            return k == primary ? static_cast<const ParticleJointState3D&>(*this) : extra[k];
+        }
+    };
+
     struct LinkedNode : KinematicParticle3D {
         LinkedNode(const char* label, int parentIndex, ParticleType3D type = ParticleType3D::Body,
             ParticleMotion3D motion = ParticleMotion3D::Kinematic);
@@ -31,6 +49,12 @@ namespace vitru {
         LinkedDisplay displayMode = LinkedDisplay::Render;
         bool renderCage = true;
         std::shared_ptr<const VspaSnapshot> bundle;
+        // offset and drive own the primary axis, including all version-1 data.
+        RevoluteAxes extraAxes{};
+        RevoluteAxes revoluteAxes() const;
+        bool setRevoluteAxes(const RevoluteAxes& config);
+        ParticlePose3D revolutePose(const ParticlePose3D& parentPose,
+            const LinkedJointState& state, float3* relativeOmega = nullptr) const;
     };
 
     struct LinkedParticleAsset {
@@ -49,8 +73,9 @@ namespace vitru {
             Z50RightThigh, Z50RightKnee, Z50RightShin, Z50RightFoot, FrameZ50NodeCount
         };
         static constexpr int MaxNodes = FrameZ50NodeCount;
+        using JointRates = std::array<float3, MaxNodes>;
         using Poses = std::array<ParticlePose3D, MaxNodes>;
-        using States = std::array<ParticleJointState3D, MaxNodes>;
+        using States = std::array<LinkedJointState, MaxNodes>;
 
         explicit LinkedParticleAsset(LinkedSkeleton skeleton = LinkedSkeleton::MsTest);
         LinkedSkeleton skeletonType() const { return skeleton_; }
@@ -62,7 +87,7 @@ namespace vitru {
         std::vector<LinkedNode> nodes;
 
         Poses evaluate(float3 origin, const States& states, int editing = -1,
-            const ParticleJoint3D* draft = nullptr) const;
+            const ParticleJoint3D* draft = nullptr, JointRates* relativeOmega = nullptr) const;
         void advance(States& states, float dt) const;
     private:
         LinkedSkeleton skeleton_;
