@@ -10,7 +10,7 @@
 namespace vitru {
 
 // Compound contacts in grid units. With the upright gyro, FRAME_Z50 can
-// shorten each leg against the floor. Spring calculations use SI units.
+// shorten each leg against a test pad. Support calculations use SI units.
 struct LinkedSandbox {
     using V = glm::dvec3;
     using M = glm::dmat3;
@@ -70,6 +70,35 @@ struct LinkedSandbox {
         double k = 0, damping = 0, travel = 0;
         double stroke = 0, peak = 0, force = 0;
         bool hitStop = false;
+        // Test pads are fixed in world space. Inclines supply vertical support
+        // (a high-grip stance), not a downhill locomotion model.
+        V pad{0}, normal{0,1,0}, anchor{0}, restOffset{0};
+        Q restRotation{1,0,0,0};
+        double pitch = 0, ankleDelta = 0, target = 0, share = .5;
+        bool plant = false, level = false, anchored = false;
+        SuspensionMode mode = SuspensionMode::Off;
+        bool powered() const { return mode == SuspensionMode::Active || mode == SuspensionMode::Hybrid; }
+        double clearance(V point) const { return glm::dot(normal, point-pad) / normal.y; }
+
+        double support(double x, double weight, double mass) const {
+            if (x <= 0 || !travel) return 0.;
+            const double speed = (x-stroke) / step;
+            const double passive = k*x + damping*speed;
+            if (!powered()) return (std::max)(0., passive);
+
+            // Engage smoothly over the first centimetre. Signed preload trim
+            // can unload the high leg. Ground reaction is always unilateral.
+            const double engage = (std::min)(1., x/.01);
+            const double trim = level ? share*weight - k*target : 0.;
+            const double rated = mass * 9.80665 * .5;
+            if (mode == SuspensionMode::Active) {
+                // Virtual position servo. Finite total actuator authority.
+                return std::clamp(passive + trim*engage, 0., 4.*rated);
+            }
+            // A hybrid retains the mechanical spring and damper when the
+            // levelling actuator saturates, including during a hard landing.
+            return (std::max)(0., passive + std::clamp(trim, -2.*rated, 2.*rated)*engage);
+        }
     };
     std::array<Leg, 2> legs{};
     std::shared_ptr<const Rig> rig;
@@ -80,8 +109,20 @@ struct LinkedSandbox {
     bool springRequested = true;
     bool springAvailable() const { return legs[0].travel > 0 || legs[1].travel > 0; }
 
+    struct Ground { const char* label; double left, right, pitch; };
+    static constexpr std::array<Ground, 7> grounds{{
+        {"FLAT",0,0,0}, {"LEFT +10 cm",.10,0,0}, {"LEFT +20 cm",.20,0,0},
+        {"RIGHT +10 cm",0,.10,0}, {"RIGHT +20 cm",0,.20,0},
+        {"TOES UP 6 deg",0,0,-6}, {"TOES DOWN 6 deg",0,0,6}
+    }};
+    int ground = 0;
+    bool limited = false;
+    static constexpr double padDepth = 2.5 / metersPerUnit; // half length
+    bool controlled() const { return rig && (legs[0].powered() || legs[1].powered()); }
+
     bool spawn(const LinkedParticleAsset& asset, double boxSize, bool stabilize = true,
-        int environment = 0, double instanceScale = 1.0, double strokeMeters = 0, bool springs = true, int drop = 0) {
+        int environment = 0, double instanceScale = 1.0, double strokeMeters = 0, bool springs = true,
+        int drop = 0, int terrain = 0) {
         *this = LinkedSandbox{};
         if (!(instanceScale > 0) || !std::isfinite(instanceScale)) return false;
         uniformScale = instanceScale;
@@ -90,8 +131,38 @@ struct LinkedSandbox {
         preset = (environment % count + count) % count;
         halfBox = boxSize * .5;
         springRequested = springs && strokeMeters == 0;
+        const int profiles = static_cast<int>(grounds.size());
+        const bool dynamic = gyro && springRequested && asset.suspensionEnabled();
+        if (dynamic) ground = (terrain % profiles + profiles) % profiles;
+        const auto& surface = grounds[ground];
+        std::shared_ptr<Rig> aligned;
+        if (surface.pitch) {
+            // Aim the sole at the known pad before touchdown. Only the sandbox
+            // snapshot is changed. The IK solver then holds this pitch.
+            aligned = std::make_shared<Rig>(asset);
+            const auto idle = asset.jointPose(asset.behaviors.front().pose);
+            const auto rest = asset.evaluate(make_float3(0.f), idle);
+            for (int i = 0; i < 2; ++i) {
+                const int foot = i ? Rig::Z50RightFoot : Rig::Z50LeftFoot;
+                const auto& cfg = asset.suspension[i];
+                const auto& node = asset.nodes[foot];
+                const auto axis = node.revoluteAxes()[0];
+                if (!axis.enabled || !cfg.ankle || (cfg.mode != SuspensionMode::Active &&
+                    cfg.mode != SuspensionMode::Hybrid)) continue;
+                const auto q = rest[foot].orientation;
+                const V up = Q(q.w,q.x,q.y,q.z) * V(0,1,0);
+                const double pitch = std::atan2(up.z,up.y);
+                const float start = idle[foot].atAxis(0,node.offset.axis).position;
+                const double wanted = glm::radians(surface.pitch) - pitch;
+                const float adjusted = std::clamp(float(start+wanted), axis.lower, axis.upper);
+                aligned->behaviors.front().pose[{foot,-1,0}] = adjusted;
+                legs[i].ankleDelta = adjusted-start;
+                if (std::abs(legs[i].ankleDelta-wanted) > .0001) limited = true;
+            }
+        }
+        const Rig& reference = aligned ? *aligned : asset;
         LinkedParticleAsset::States joints;
-        compression = asset.compressLegs(joints, asset.suspension, 3, strokeMeters, metersPerUnit * uniformScale);
+        compression = reference.compressLegs(joints, asset.suspension, 3, strokeMeters, metersPerUnit * uniformScale);
         V low, high;
         if (!assemble(asset, joints, low, high)) return false;
         viewHeight = height;
@@ -105,25 +176,66 @@ struct LinkedSandbox {
         // No pre-rotation. Authored +Z stays forward and +Y stays up.
         center += V(-.5 * (high.x + low.x), -halfBox + gap - low.y, -.5 * (high.z + low.z));
         if (gyro && asset.suspensionEnabled()) {
+            double lift = 0;
+            const double slope = glm::radians(surface.pitch);
+            const double base = padDepth * std::abs(std::tan(slope));
             for (int i = 0; i < 2; ++i) {
                 const auto& cfg = asset.suspension[i];
                 auto& leg = legs[i];
                 leg.foot = i ? Rig::Z50RightFoot : Rig::Z50LeftFoot;
                 const Part& foot = parts[leg.foot];
+                leg.pitch = slope;
+                leg.restRotation = foot.rotation;
+                leg.restOffset = foot.offset - parts[0].offset;
+                leg.normal = V(0,std::cos(slope),std::sin(slope));
+                leg.pad = center + foot.offset;
+                leg.pad.y = -halfBox + base + (i ? surface.right : surface.left)/metersPerUnit;
                 const V sole = foot.offset + foot.rotation *
-                    foot.support(glm::conjugate(foot.rotation) * V(0,-1,0));
-                leg.touchdown = parts[0].offset.y - sole.y - halfBox;
-                if (cfg.mode != SuspensionMode::Passive && cfg.mode != SuspensionMode::Hybrid) continue;
+                    foot.support(glm::conjugate(foot.rotation) * -leg.normal);
+                const double distance = leg.clearance(center+sole);
+                lift = (std::max)(lift, gap-distance);
+                leg.touchdown = center.y + parts[0].offset.y - distance;
+                if (cfg.mode == SuspensionMode::Off) continue;
                 Rig::States limit;
-                leg.travel = asset.compressLegs(limit, asset.suspension, 1 << i,
+                leg.travel = reference.compressLegs(limit, asset.suspension, 1 << i,
                     .01 * cfg.travelCm, metersPerUnit * uniformScale);
-                if (leg.travel < .0001) { leg.travel = 0; continue; }
+                if (leg.travel < .0001) {
+                    limited = true;
+                    leg.travel = 0;
+                    continue;
+                }
+                leg.mode = cfg.mode;
+                leg.plant = cfg.plant && leg.powered();
+                leg.level = cfg.level && leg.powered();
                 leg.k = 1000. * cfg.stiffnessKNm;
                 // Damping ratio for each side referenced to half the assembled mass.
                 leg.damping = .02 * cfg.dampingPercent * std::sqrt(leg.k * .5 / invMass);
             }
-            if (springAvailable() && springRequested)
-                rig = std::make_shared<Rig>(asset);
+            if (springAvailable() && springRequested) {
+                rig = aligned ? aligned : std::make_shared<Rig>(asset);
+                // Measure the requested drop from the first surface contacted.
+                if (lift + height > boxSize) return false;
+                center.y += lift;
+                const double excess = (std::max)(0., lift + height + gap - boxSize);
+                center.y -= excess;
+                gap -= excess;
+                startGap = gap * metersPerUnit;
+                // A common root height keeps the pelvis level with different
+                // leg lengths. Reserve 20% of the shared stroke for standing sag.
+                const double top = (std::min)(legs[0].touchdown,legs[1].touchdown);
+                double range = 1.e6;
+                for (auto& l : legs) {
+                    l.target = (l.touchdown-top)*metersPerUnit;
+                    range = (std::min)(range, l.travel-l.target);
+                }
+                if (range <= 0 && controlled()) limited = true;
+                for (auto& l : legs)
+                    l.target = std::clamp(l.target + .20*(std::max)(0.,range), 0., l.travel);
+            }
+            else if (ground) {
+                // A locked rig must not keep an artificial ankle pose.
+                return spawn(asset,boxSize,stabilize,environment,instanceScale,strokeMeters,springs,drop,0);
+            }
         }
         return true;
     }
@@ -190,18 +302,31 @@ struct LinkedSandbox {
         for (int i = 0; i < 2; ++i) {
             auto& l = legs[i];
             freeStroke[i] = (l.touchdown - root.y) * metersPerUnit;
+            if (l.pitch != 0) {
+                // Project from the unloaded pose so motion along a ramp changes
+                // available travel without feeding the last IK residual back.
+                const Q q = rotation * l.restRotation;
+                const V sole = root + rotation*l.restOffset +
+                    q*parts[l.foot].support(glm::conjugate(q) * -l.normal);
+                freeStroke[i] = -l.clearance(sole)*metersPerUnit;
+            }
             maxRise = (std::max)(maxRise, freeStroke[i]);
         }
         if (maxRise <= 0 && legs[0].stroke == 0 && legs[1].stroke == 0) return;
 
+        // Balance the roll moment at the mass center. The upright gyro takes
+        // any residual torque, including intervals of single-foot contact.
+        const double left = parts[legs[0].foot].offset.x;
+        const double right = parts[legs[1].foot].offset.x;
+        if (std::abs(right-left) > 1.e-8) {
+            legs[0].share = std::clamp(right/(right-left), 0., 1.);
+            legs[1].share = 1.-legs[0].share;
+        }
         auto reaction = [&](int i, double rise) {
-            const auto& l = legs[i];
-            const double x = freeStroke[i] - rise;
-            if (x <= 0 || !l.travel) return 0.;
-            return (std::max)(0., l.k * x + l.damping * (x - l.stroke) / step);
+            return legs[i].support(freeStroke[i]-rise, gravity().acceleration/invMass, 1./invMass);
         };
         // For a free prediction y*, find dy = dt^2 * sum(F(y*+dy)) / mass.
-        // The residual is monotone even as one of the feet loses contact.
+        // Bisection brackets the solution across clipping and contact changes.
         double lo = 0, hi = maxRise;
         for (int j = 0; j < 36 && hi > 0; ++j) {
             const double mid = .5 * (lo + hi);
@@ -269,17 +394,22 @@ struct LinkedSandbox {
             const Q q = rotation * p.rotation;
             for (int k = 0; k < 3; ++k) for (double sign : {-1., 1.}) {
                 const V n = M(1)[k] * sign;
-                const V arm = r + q * p.support(glm::conjugate(q) * n);
-                const double distance = halfBox - sign * (center[k] + arm[k]);
+                Leg* pad = nullptr;
+                if (rig && n.y < 0) for (auto& l : legs) if (l.foot == i) pad = &l;
+                const V arm = r + q * p.support(glm::conjugate(q) * (pad ? -pad->normal : n));
+                const double distance = pad ? pad->clearance(center+arm) :
+                    halfBox - sign * (center[k] + arm[k]);
+                if (pad && (distance > skin || pad->force <= 0)) pad->anchored = false;
                 if (n.y < 0) gap = (std::min)(gap, distance);
                 if (distance > skin) continue;
                 // Spring support has already changed vertical speed. Keep the
                 // contact and its friction budget without a second normal impulse.
-                const Leg* support = nullptr;
-                if (rig && n.y < 0) for (const auto& l : legs)
-                    if (l.foot == i && l.travel > 0 && distance >= -skin) support = &l;
-                if (support) {
-                    contacts.push_back({i, arm, -n, support->force * step / metersPerUnit, V(0), true});
+                if (pad && pad->travel > 0 && distance >= -skin) {
+                    if (pad->plant && !pad->anchored && pad->force > 0) {
+                        pad->anchor = center+arm;
+                        pad->anchored = true;
+                    }
+                    contacts.push_back({i, arm, -n, pad->force * step / metersPerUnit, V(0), true});
                     continue;
                 }
                 contacts.push_back({i, arm, -n});
@@ -312,7 +442,13 @@ struct LinkedSandbox {
                 apply((c.load - old) * c.normal);
             }
             const V v = speed();
-            const V slip = v - c.normal * glm::dot(v, c.normal);
+            V slip = v - c.normal * glm::dot(v, c.normal);
+            // Recover small lateral drift within the same friction cone.
+            if (c.compliant) for (const auto& l : legs) if (l.foot == c.node && l.anchored) {
+                V drift = center + c.arm - l.anchor;
+                drift.y = 0;
+                slip += 12. * drift;
+            }
             if (glm::length(slip) < 1.e-12) continue;
             V next = c.friction - slip / effective(glm::normalize(slip));
             const double limit = .65 * c.load;

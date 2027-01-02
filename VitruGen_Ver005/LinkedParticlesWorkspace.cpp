@@ -738,7 +738,6 @@ bool LinkedParticlesWorkspace::available(int i) const {
             if (!(legMask & (1 << k))) continue;
             const auto mode = suspensionDraft[k].mode;
             if (mode == Mode::Off) continue;
-            if (i < 4 && mode == Mode::Active) continue;
             if (i >= 5 && i <= 7 && mode == Mode::Passive) continue;
             return true;
         }
@@ -1901,16 +1900,16 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
     if (operation || naming.isActive()) return true;
     const auto a = e.action;
     if (active() && page == Page::Sandbox) {
-        auto restart = [&](bool gyro, int gravity, bool springs, double stroke, int drop) {
+        auto restart = [&](bool gyro, int gravity, bool springs, double stroke, int drop, int groundChange = 0) {
             vitru::LinkedSandbox trial;
             if (!trial.spawn(*this, 2*sandbox->halfBox, gyro, gravity, sandbox->uniformScale,
-                    stroke, springs, drop)) {
+                    stroke, springs, drop, sandbox->ground + groundChange)) {
                 status = "OUTSIDE BOX";
                 return;
             }
             status = trial.compression + .0001 < stroke ? "IK / TRAVEL LIMIT" : "";
             *sandbox = std::move(trial);
-            if ((row == 6 && !sandbox->springAvailable()) || (row == 8 && sandbox->rig)) row = 1;
+            if (row == 6 && !sandbox->springAvailable()) row = 1;
         };
         if (a == Action::Back) {
             sandbox.reset();
@@ -1929,7 +1928,7 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
                     if (index <= 1) return true;
                     if (sandbox->running || !suspensionEnabled()) return false;
                     if (index == 6) return sandbox->springAvailable();
-                    if (index == 8) return !sandbox->rig;
+                    if (index == 8) return true;
                     return index == 7;
                 };
                 do {
@@ -1953,6 +1952,10 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
                 // E repeats the current drop, including its scale and gravity.
                 restart(sandbox->gyro, sandbox->preset, sandbox->springRequested, sandbox->compression,
                     sandbox->dropIndex + (a == Action::Activate ? 0 : direction));
+            }
+            else if (panel && row == 8 && sandbox->rig) {
+                restart(sandbox->gyro, sandbox->preset, true, 0, sandbox->dropIndex,
+                    a == Action::Activate ? -sandbox->ground : direction);
             }
             else if (panel && row == 8) {
                 const double request = a == Action::Activate ? 0. :
@@ -2177,6 +2180,31 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
             glVertex3f(-span, floorY, x); glVertex3f(span, floorY, x);
         }
         glEnd();
+        if (sandbox->ground) {
+            // Outline the two foot test surfaces in the same frame as contact.
+            const auto& legs = sandbox->legs;
+            const double width = (std::min)(1.6 * meter, .45 * std::abs(legs[1].pad.x - legs[0].pad.x));
+            const double depth = sandbox->padDepth;
+            for (const auto& leg : legs) {
+                auto vertex = [&](double x, double z) {
+                    glVertex3d(leg.pad.x+x, leg.pad.y-z*std::tan(leg.pitch), leg.pad.z+z);
+                };
+                glColor3f(.24f,.82f,.78f);
+                glBegin(GL_LINE_LOOP);
+                vertex(-width,-depth); vertex(width,-depth); vertex(width,depth); vertex(-width,depth);
+                glEnd();
+                glColor3f(.21f,.55f,.60f);
+                glBegin(GL_LINES);
+                for (int j=-4; j<=4; ++j) {
+                    vertex(-width,j*.2*depth); vertex(width,j*.2*depth);
+                }
+                for (double x : {-width,width}) for (double z : {-depth,depth}) {
+                    vertex(x,z);
+                    glVertex3d(leg.pad.x+x,floorY,leg.pad.z+z);
+                }
+                glEnd();
+            }
+        }
     }
 
     // The editor always shows the active proxy, independent of saved display/cage flags.
@@ -2607,26 +2635,37 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             if (suspensionEnabled()) {
                 section("Suspension / drop test");
                 const bool paused = !test.running;
-                const string response = test.rig ? "SPRING" : test.springAvailable() ? "FIXED" :
+                const string response = test.controlled() ? "CONTROLLED" :
+                    test.rig ? "SPRING" : test.springAvailable() ? "FIXED" :
                     !test.gyro ? "FIXED / GYRO OFF" : "FIXED / CHECK MODE OR AXES";
                 list.rows.push_back({ "[7]: RESPONSE", response, paused && test.springAvailable(), row == 6 });
                 list.rows.push_back({ "[8]: DROP HEIGHT", (test.dropIndex ? "" : string("AUTO / ")) +
                     reading(test.startGap) + " m", paused, row == 7 });
                 if (test.rig) {
+                    list.rows.push_back({ "[9]: GROUND", test.grounds[test.ground].label, paused, row == 8 });
                     for (int i = 0; i < 2; ++i) {
                         const auto& leg = test.legs[i];
                         const string info = !leg.travel ? "RIGID" :
                             reading(100*leg.stroke) + " cm / peak " + reading(100*leg.peak) +
                             " cm / " + reading(.001*leg.force) + " kN" + (leg.hitStop ? " / STOP" : "");
-                        list.rows.push_back({ i ? "RIGHT" : "LEFT", info, false, false });
+                        const char* drive = leg.mode == vitru::SuspensionMode::Active ? " ACT" :
+                            leg.mode == vitru::SuspensionMode::Hybrid ? " HYB" : "";
+                        list.rows.push_back({ string(i ? "RIGHT" : "LEFT") + drive, info, false, false });
                     }
                 }
                 else list.rows.push_back({ "[9]: MANUAL COMPRESSION", reading(test.compression) + " m", paused, row == 8 });
                 p.footerLine2 = paused ? "A/D: Change    [8] E: Repeat drop    Changes reset preview" :
                     "Pause to edit    Green dots: Contacts    STOP: Travel limit reached";
-                if (row == 8) hud.helpLine = "Manual IK    A/D: 5 cm    E: Reset    " + status;
+                if (row == 8) hud.helpLine = test.rig ?
+                    "A/D: Test surface    E: Flat    Q: Exit preview" : "Manual IK    A/D: 5 cm    E: Reset    " + status;
+                if (test.limited) p.footerLine2 = "LIMIT: Check leg travel and ankle range    STOP: Travel reached";
                 if (row == 7) hud.helpLine = "A/D: Drop height    E: Restart paused    Q: Exit preview";
-                if (row == 6) hud.helpLine = "A/D or E: Spring / fixed pose    Q: Exit preview";
+                if (row == 6) hud.helpLine = "A/D or E: Dynamic / fixed pose    Q: Exit preview";
+                if (test.controlled()) {
+                    auto angle = [&](int side) { return reading(glm::degrees(test.legs[side].ankleDelta)); };
+                    hud.inlineDetails[3] = "Gyro ON    Tilt " + reading(test.tilt()) + " deg    Ankle trim L/R " +
+                        angle(0) + " / " + angle(1) + " deg";
+                }
             }
         }
         else if (suspensionPage()) {
@@ -2675,10 +2714,10 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 add("SUSPENSION TYPE", field(types[int(l.mode)], types[int(r.mode)]));
                 add("SELECT LEG", side);
                 section("Mechanical properties");
-                add("SPRING STIFFNESS", field(to_string(l.stiffnessKNm)+" kN/m",to_string(r.stiffnessKNm)+" kN/m"));
+                add("SPRING / SERVO STIFFNESS", field(to_string(l.stiffnessKNm)+" kN/m",to_string(r.stiffnessKNm)+" kN/m"));
                 add("DAMPING RATIO", field(reading(.01*l.dampingPercent),reading(.01*r.dampingPercent)));
                 add("MAX COMPRESSION", field(to_string(l.travelCm)+" cm",to_string(r.travelCm)+" cm"));
-                section("Active stabilization / tuning only");
+                section("Active stabilization / ACTIVE and HYBRID");
                 add("FOOT PLANTING", toggle(l.plant,r.plant));
                 add("AUTO LEVEL PELVIS", toggle(l.level,r.level));
                 add("ANKLE COMPENSATION", toggle(l.ankle,r.ankle));
@@ -2692,13 +2731,13 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 for (const auto& n : nodes) if (n.enabled) kg += n.mass;
                 const double load = .5*kg*9.80665;
                 auto sag = [&](const vitru::LegSuspension& x) {
-                    return x.mode == vitru::SuspensionMode::Passive || x.mode == vitru::SuspensionMode::Hybrid ?
+                    return x.mode == vitru::SuspensionMode::Passive ?
                         reading(load / (10.*x.stiffnessKNm)) + " cm" : string("--");
                 };
                 hud.inlineDetails = { "Earth estimate / equal support",
                     "Per leg " + reading(load/1000.) + " kN",
-                    "Static sag L " + sag(suspensionDraft[0]) + "   R " + sag(suspensionDraft[1]),
-                    "Sandbox springs: PASSIVE / HYBRID + gyro ON" };
+                    "Passive sag L " + sag(suspensionDraft[0]) + "   R " + sag(suspensionDraft[1]),
+                    "Gyro ON    Level target: 20% of shared travel" };
             }
         }
         else if (page == Page::StateManager) {
