@@ -40,12 +40,12 @@ public:
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, StateManager, StatePose, Tracking, Transitions, StatePreview, Suspension, LegMapping, Sandbox };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, StateManager, StatePose, Tracking, Transitions, StatePreview, Suspension, LegMapping, Sandbox, Gait };
     enum ConfigurationRow {
         ZPositionRow, YPositionRow, SaveProjectRow, ClearAssetRow, MultibodyRow,
         SuspensionRow, BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
     };
-    enum class PendingAction { None, ReplaceDraft, Clear, DeleteState, ResetPose, DiscardPose, DiscardSuspension };
+    enum class PendingAction { None, ReplaceDraft, Clear, DeleteState, ResetPose, DiscardPose, DiscardSuspension, DiscardGait };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -65,6 +65,22 @@ private:
     void sampleSuspension();
     void tuneSuspension(int direction);
     void suspensionCommand(WorkspaceServices&);
+    struct WalkPreview {
+        vitru::GaitSettings config;
+        vitru::GaitFrame frame;
+        States rest{};
+        std::array<glm::vec3,2> soles{};
+        int source = 0;
+        bool running = false, changed = false, valid = false;
+        double phase = 0, duration = 0, scale = 100;
+        std::string problem;
+    } walk;
+    void openWalk(bool play);
+    void validateWalk();
+    void sampleWalk();
+    void tuneWalk(int d);
+    void walkCommand(WorkspaceServices&);
+    void drawWalk(glm::vec3 origin) const;
     struct Visual;
     using VisualSet = std::array<std::array<std::unique_ptr<Visual>, vitru::handCases>, MaxNodes>;
     VisualSet visuals{};

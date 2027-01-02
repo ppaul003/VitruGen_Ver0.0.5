@@ -55,12 +55,25 @@ namespace vitru {
     // Body angles use radians, sub-link angles degrees, slides use grid units.
     using PoseChannel = std::array<int, 3>;
     using BehaviorPose = std::map<PoseChannel, float>;
+    // Kinematic preview settings. Distances are physical, independent of grid scale.
+    struct GaitSettings {
+        bool authored = false, loop = false, backward = false, rightFirst = false;
+        int stepCm = 150, clearanceCm = 35, crouchCm = 20, stepsPerMinute = 60, doubleSupport = 20;
+    };
+    struct GaitFrame {
+        double progress = 0; // signed root translation, meters
+        std::array<double,2> footZ{}, lift{}; // world travel relative to the initial stance
+        int swing = -1;
+    };
+    GaitFrame gaitFrame(const GaitSettings& gait, double phase);
+
     struct BehaviorState {
         int id = 0;
         std::string name = "IDLE";
         bool inheritIdle = false;
         IdleSettings tracking;
         BehaviorPose pose;
+        GaitSettings gait;
     };
     constexpr int maxBehaviors = 128;
     bool validBehaviorName(const std::string& name);
@@ -140,6 +153,9 @@ namespace vitru {
         // Starts at IDLE. Returns achieved vertical stroke in meters, limiting both sides together.
         double compressLegs(States& out, const LegPair& settings, int legMask,
             double requested, double metersPerGridUnit) const;
+        // Gait IK uses the selected behavior pose, independent of suspension mode.
+        bool solveGait(States& out, const States& rest, const GaitSettings& gait,
+            const GaitFrame& frame, double metersPerGridUnit) const;
         BehaviorPose resolvedPose(int index) const;
         States jointPose(const BehaviorPose& pose) const;
         int slice = 0, height = 0;
@@ -149,6 +165,9 @@ namespace vitru {
             const ParticleJoint3D* draft = nullptr, JointRates* relativeOmega = nullptr) const;
         void advance(States& states, float dt) const;
     private:
+        bool solveLegTargets(States& out, const States& rest, const LegPair& config, int mask,
+            const std::array<double,2>& rise, const std::array<double,2>& forward,
+            double metersPerGridUnit) const;
         LinkedSkeleton skeleton_;
     };
 

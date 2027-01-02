@@ -307,6 +307,17 @@ void LinkedParticlesWorkspace::update(const WorkspaceFrameContext& frame, Worksp
         sandbox->update(frame.deltaTime);
         return;
     }
+    if (active() && page == Page::Gait) {
+        if (walk.running && frame.deltaTime > 0 && std::isfinite(frame.deltaTime)) {
+            walk.phase += (std::min)(.1, double(frame.deltaTime))/walk.duration;
+            if (walk.phase >= 1.) {
+                if (walk.config.loop) walk.phase -= std::floor(walk.phase);
+                else { walk.phase = 1.; walk.running = false; }
+            }
+            sampleWalk();
+        }
+        return;
+    }
     if (active() && page == Page::StatePreview) {
         if (aim.running && frame.deltaTime > 0) tickIdle(std::min(float(frame.deltaTime), .05f));
         return;
@@ -698,6 +709,7 @@ int LinkedParticlesWorkspace::rowCount() const {
     case Page::Cases: return 11;
     case Page::Suspension: return 12;
     case Page::LegMapping: return 11;
+    case Page::Gait: return 13;
     case Page::StateManager: return 11;
     case Page::StatePose: return 12;
     case Page::Tracking: return 11;
@@ -730,6 +742,7 @@ bool LinkedParticlesWorkspace::available(int i) const {
     }
 
     const auto& node = nodes[selected];
+    if (page == Page::Gait) return true;
     if (page == Page::LegMapping) return i == 0 || i >= 5;
     if (page == Page::Suspension) {
         using Mode = vitru::SuspensionMode;
@@ -746,7 +759,8 @@ bool LinkedParticlesWorkspace::available(int i) const {
     if (page == Page::StateManager) {
         if (i == 1) return behaviors.size() < vitru::maxBehaviors && nextBehaviorId < 1000000000;
         if (i == 2 || i == 3) return behaviorIndex != 0;
-        return i != 6; // State transitions reserved.
+        if (i == 6) return skeletonType() == vitru::LinkedSkeleton::FrameZ50;
+        return true;
     }
     if (page == Page::StatePose) {
         if (i == 1 || i == 2) return selected != Master && node.offset.kind != JointKind3D::Fixed;
@@ -808,6 +822,20 @@ void LinkedParticlesWorkspace::moveRow(int d) {
     do { row = (row + d + count) % count; } while (!available(row));
 }
 void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
+    if (active() && page == Page::Gait) {
+        panel = true;
+        walk.running = false;
+        if (walk.changed && pending != PendingAction::DiscardGait) {
+            pending = PendingAction::DiscardGait;
+            status = "Q again: discard gait edits    [12]: Commit";
+            return;
+        }
+        pending = PendingAction::None;
+        page = Page::StateManager;
+        row = 6;
+        applyPose(behaviorIndex);
+        return;
+    }
     if (active() && suspensionPage()) {
         panel = true;
         if (page == Page::LegMapping) {
@@ -954,6 +982,194 @@ void LinkedParticlesWorkspace::applyPose(int index, bool draftPose) {
     }
 }
 
+void LinkedParticlesWorkspace::openWalk(bool play) {
+    walk = WalkPreview{};
+    walk.source = behaviorIndex;
+    // IDLE is never converted into a movement state. Reuse WALKING when
+    // present, otherwise stage its inherited pose without mutating the table.
+    if (!behaviorIndex) for (int i=1; i<int(behaviors.size()); ++i)
+        if (behaviors[i].name == "WALKING") { walk.source=i; break; }
+    walk.config = behaviors[walk.source].gait;
+    walk.scale = vitru::LinkedSandbox::metersPerUnit * arbiter->sandboxScale();
+    applyPose(walk.source);
+    walk.rest = states;
+    page = Page::Gait;
+    panel = true;
+    row = 0;
+    validateWalk();
+    walk.running = play && walk.valid;
+}
+
+void LinkedParticlesWorkspace::sampleWalk() {
+    walk.frame = vitru::gaitFrame(walk.config,walk.phase);
+    if (!solveGait(states,walk.rest,walk.config,walk.frame,walk.scale)) {
+        walk.running = walk.valid = false;
+        walk.problem = "IK LIMIT: Shorten step or reduce clearance";
+        states = walk.rest;
+    }
+}
+
+void LinkedParticlesWorkspace::validateWalk() {
+    walk.valid = walk.running = false;
+    walk.phase = 0;
+    states = walk.rest;
+    walk.problem = "Check both leg chains and local X hinges";
+    const auto rest = evaluate(make_float3(0.f),walk.rest);
+    for (int side=0; side<2; ++side) {
+        const int foot = side ? Z50RightFoot : Z50LeftFoot;
+        for (int j=foot-3; j<=foot; ++j) {
+            const auto axis = nodes[j].revoluteAxes()[0];
+            if (!nodes[j].enabled || !axis.enabled || !(axis.maxSpeed>0)) return;
+        }
+        const auto& n = nodes[foot];
+        const auto shape = n.collision(rest[foot]);
+        const auto q = rest[foot].orientation;
+        using Box = vitru::LinkedSandbox;
+        Box::Part p{Box::vectorOf(rest[foot].center),Box::vectorOf(vgrotation::axes(shape,n.radius)),
+            glm::normalize(Box::Q(q.w,q.x,q.y,q.z)),shape.kind,n.radius};
+        walk.soles[side] = vec3(p.offset+p.rotation*p.support(glm::conjugate(p.rotation)*Box::V(0,-1,0)));
+    }
+    if (std::abs(walk.soles[0].y-walk.soles[1].y)*walk.scale > .005) {
+        walk.problem = "Level both foot colliders in the starting pose";
+        return;
+    }
+    // Find the slowest hinge over the whole cycle, then scale one common
+    // clock. Clamping individual joints during playback would slide the feet.
+    constexpr int samples = 240;
+    double seconds = 120./walk.config.stepsPerMinute;
+    States previous{}, current{};
+    for (int k=0; k<=samples; ++k) {
+        const auto frame = vitru::gaitFrame(walk.config,double(k)/samples);
+        if (!solveGait(current,walk.rest,walk.config,frame,walk.scale)) {
+            walk.problem = "IK LIMIT at " + to_string(k*100/samples) + "%: Check reach / X limits";
+            return;
+        }
+        if (k) for (int j=Z50LeftThigh; j<=Z50RightFoot; ++j) {
+            const auto axis = nodes[j].offset.axis;
+            const double delta = current[j].atAxis(0,axis).position-previous[j].atAxis(0,axis).position;
+            seconds = (std::max)(seconds,1.02*samples*std::abs(delta)/nodes[j].revoluteAxes()[0].maxSpeed);
+        }
+        previous = current;
+    }
+    walk.duration = seconds;
+    walk.valid = true;
+    walk.problem.clear();
+    sampleWalk();
+}
+
+void LinkedParticlesWorkspace::tuneWalk(int d) {
+    auto& g = walk.config;
+    if (row == 0) {
+        if (!walk.valid) return;
+        if (walk.phase >= 1.) {
+            walk.phase=0;
+            sampleWalk();
+            if (!walk.valid) return;
+        }
+        walk.running = !walk.running;
+        return;
+    }
+    if (row == 1 || row == 2) {
+        walk.running = false;
+        walk.phase = row == 2 ? 0. : std::clamp(walk.phase+.01*d,0.,1.);
+        if (walk.valid) sampleWalk();
+        return;
+    }
+    switch (row) {
+    case 3: g.loop = !g.loop; break;
+    case 4: g.backward = !g.backward; break;
+    case 5: g.rightFirst = !g.rightFirst; break;
+    case 6: g.stepCm = std::clamp(g.stepCm+10*d,10,400); break;
+    case 7: g.clearanceCm = std::clamp(g.clearanceCm+5*d,5,120); break;
+    case 8: g.crouchCm = std::clamp(g.crouchCm+5*d,5,80); break;
+    case 9: g.stepsPerMinute = std::clamp(g.stepsPerMinute+5*d,10,120); break;
+    case 10: g.doubleSupport = std::clamp(g.doubleSupport+5*d,0,50); break;
+    default: return;
+    }
+    walk.changed = true;
+    validateWalk();
+}
+
+void LinkedParticlesWorkspace::walkCommand(WorkspaceServices& s) {
+    if (row == 12) { back(s); return; }
+    pending = PendingAction::None;
+    if (row != 11) {
+        if (row <= 5) tuneWalk(row==1 ? 0 : 1);
+        return;
+    }
+    if (!walk.valid) { status = walk.problem; return; }
+    if (!walk.source) {
+        if (behaviors.size() >= vitru::maxBehaviors || nextBehaviorId >= 1000000000) {
+            status = "State table full";
+            return;
+        }
+        vitru::BehaviorState item;
+        item.id = nextBehaviorId++;
+        item.name = "WALKING";
+        item.inheritIdle = true;
+        item.tracking = behaviors.front().tracking;
+        behaviors.push_back(std::move(item));
+        walk.source = int(behaviors.size())-1;
+    }
+    behaviorIndex = walk.source;
+    walk.config.authored = true;
+    behaviors[behaviorIndex].gait = walk.config;
+    walk.changed = false;
+    markDraft();
+    back(s);
+    status = "Gait committed to " + behaviors[behaviorIndex].name + "    [10]: Save As";
+}
+
+void LinkedParticlesWorkspace::drawWalk(vec3 origin) const {
+    const auto& g = walk.config;
+    const float meter = 1.f / float(walk.scale);
+    const float scroll = g.loop ? float(walk.frame.progress) : 0.f;
+    const float floorY = origin.y + walk.soles[0].y;
+    const float spacing = g.loop ? .005f*g.stepCm : 1.f;
+    const float shift = std::fmod(scroll,spacing);
+    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT | GL_POINT_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_POINT_SPRITE_ARB);
+    glDisable(GL_VERTEX_PROGRAM_POINT_SIZE_NV);
+    glColor3f(.24f,.38f,.48f);
+    glBegin(GL_LINES);
+    for (int i=-5; i<=5; ++i) {
+        glVertex3f(origin.x+i*meter,floorY,origin.z-6*meter);
+        glVertex3f(origin.x+i*meter,floorY,origin.z+6*meter);
+    }
+    for (int i=-int(6/spacing); i<=int(6/spacing); ++i) {
+        const float z = origin.z + (i*spacing-shift)*meter;
+        glVertex3f(origin.x-5*meter,floorY,z);
+        glVertex3f(origin.x+5*meter,floorY,z);
+    }
+    glEnd();
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(2);
+    glPointSize(8);
+    for (int side=0; side<2; ++side) {
+        const vec3 base = origin + walk.soles[side];
+        auto vertex = [&](const vitru::GaitFrame& f, int cycle) {
+            glVertex3f(base.x,base.y+meter*float(f.lift[side]),
+                base.z+meter*float(f.footZ[side]+cycle*.02*g.stepCm-scroll));
+        };
+        if (side) glColor3f(1,.69f,.19f);
+        else glColor3f(.18f,.88f,1);
+        const int copies = g.loop ? 1 : 0;
+        for (int i=-copies; i<=copies; ++i) {
+            glBegin(GL_LINE_STRIP);
+            for (int k=0; k<=80; ++k) vertex(vitru::gaitFrame(g,k/80.),i);
+            glEnd();
+        }
+        if (side != walk.frame.swing) glColor3f(.34f,1,.6f);
+        glBegin(GL_POINTS);
+        vertex(walk.frame,0);
+        glEnd();
+    }
+    glPopAttrib();
+}
+
 void LinkedParticlesWorkspace::startStatePreview() {
     if (page != Page::StatePreview) previewFromTracking = page == Page::Tracking;
     page = Page::StatePreview;
@@ -989,7 +1205,11 @@ void LinkedParticlesWorkspace::manageState(WorkspaceServices& s) {
         poseParticle(selected);
         break;
     case 5: page = Page::Tracking; row = 0; break;
-    case 7: startStatePreview(); break;
+    case 6: openWalk(false); break;
+    case 7:
+        if (behaviors[behaviorIndex].gait.authored) openWalk(true);
+        else startStatePreview();
+        break;
     case 8: case 9: saveAssembly(row == 9); break;
     case 10: back(s); break;
     }
@@ -1643,6 +1863,7 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
             selected = attachedNode(d);
         }
     }
+    else if (page == Page::Gait) tuneWalk(d);
     else if (suspensionPage()) tuneSuspension(d);
     else if (page == Page::Cases) adjustCase(d);
     else if (page == Page::StateManager) {
@@ -1775,6 +1996,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); break;
         }
     }
+    else if (page == Page::Gait) walkCommand(s);
     else if (suspensionPage()) suspensionCommand(s);
     else if (page == Page::StateManager) manageState(s);
     else if (page == Page::StatePose) poseCommand(s);
@@ -1884,6 +2106,7 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
                 page == Page::Cases ? row >= 3 && row <= 8 :
                 page == Page::Suspension ? row >= 2 && row <= 4 :
                 page == Page::LegMapping ? row >= 6 && row <= 8 :
+                page == Page::Gait ? row == 1 || (row >= 6 && row <= 10) :
                 page == Page::StateManager ? false :
                 page == Page::Tracking ? row <= 4 || row == 7 || row == 8 :
                 page == Page::StatePose ? (row == 1 && (jogging || nodes[selected].offset.kind == JointKind3D::Prismatic)) ||
@@ -2012,6 +2235,11 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         if (a == Action::Toggle) jogging = false;
     }
     if (a == Action::Back) { back(s); return true; }
+    if (active() && page == Page::Gait && !panel && a == Action::Activate) {
+        row = 0;
+        walkCommand(s);
+        return true;
+    }
     if (active() && a == Action::Toggle && picked) { panel = !panel; return true; }
 
     if (active() && !panel) {
@@ -2072,12 +2300,20 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         suspensionDraft[0].mode != vitru::SuspensionMode::Off &&
         suspensionDraft[1].mode != vitru::SuspensionMode::Off)
         origin.y -= float(actualStroke / (vitru::LinkedSandbox::metersPerUnit * arbiter->sandboxScale()));
-    const bool playing = dropping || (!setup && (suspensionPage() || (page == Page::StatePreview && aim.running)));
+    const bool walking = !setup && active() && page == Page::Gait;
+    const bool playing = walking || dropping || (!setup && (suspensionPage() || (page == Page::StatePreview && aim.running)));
     const bool cockpit = playing && aim.cockpit;
     // Layer 2 previews the authored assembly at its XY workplane placement.
     // Temporary articulation, uncommitted joint edits and test damage stay in Layer 3.
     const bool editing = !setup && this->editing();
-    const auto poses = evaluate(make_float3(origin.x, origin.y, origin.z),
+    vec3 modelOrigin = origin;
+    if (walking && walk.valid) {
+        // In loop mode the floor scrolls beneath the body. In step mode
+        // the body travels in world space and finishes with both feet down.
+        modelOrigin.y -= float(.01*walk.config.crouchCm/walk.scale);
+        if (!walk.config.loop) modelOrigin.z += float(walk.frame.progress/walk.scale);
+    }
+    const auto poses = evaluate(make_float3(modelOrigin.x, modelOrigin.y, modelOrigin.z),
         setup ? States{} : states, editing ? candidate : -1, &draft);
     array<vec3, MaxNodes> centers{}, pivots{};
     array<bool, MaxNodes> visible{};
@@ -2132,7 +2368,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     // Keep the previous 45-degree framing while matching the shader's FOV.
     const float framing = std::tan(22.5f * .01745329252f) / std::tan(fov * .00872664626f);
     const float distance = (dropping ? float(3.15 * sandbox->viewHeight) :
-        setup ? box * 1.65f : .56f) * zoom * framing;
+        setup ? box * 1.65f : walking ? .32f : .56f) * zoom * framing;
     if (cockpit) {
         glRotatef(180, 0, 1, 0);
         glRotatef(-angle(Chest,0), 1, 0, 0);
@@ -2260,6 +2496,10 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     }
 
     if (setup || playing) {
+        if (walking && walk.valid) {
+            glUseProgram(0);
+            drawWalk(origin);
+        }
         if (dropping) {
             glUseProgram(0);
             glDisable(GL_LIGHTING);
@@ -2740,6 +2980,40 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                     "Gyro ON    Level target: 20% of shared travel" };
             }
         }
+        else if (page == Page::Gait) {
+            const auto& g = walk.config;
+            const string target = walk.source ? behaviors[walk.source].name : "WALKING";
+            const string phase = to_string(int(std::round(100*walk.phase))) + "%";
+            p.panelContextLine = "LOCOMOTION / " + target + (walk.changed ? " *" : "");
+            list.heading = "Kinematic preview";
+            add("PLAYBACK",walk.running ? "RUN" : "PAUSE");
+            add("PHASE",phase);
+            add("RESET");
+            section("Gait settings");
+            add("PATTERN",g.loop ? "WALK LOOP" : "STEP + CLOSE");
+            add("DIRECTION",g.backward ? "BACKWARD -Z" : "FORWARD +Z");
+            add("LEAD FOOT",g.rightFirst ? "RIGHT" : "LEFT");
+            add("STEP LENGTH",to_string(g.stepCm)+" cm");
+            add("FOOT CLEARANCE",to_string(g.clearanceCm)+" cm");
+            add("STANCE DROP",to_string(g.crouchCm)+" cm");
+            add("CADENCE",to_string(g.stepsPerMinute)+" steps/min");
+            add("DOUBLE SUPPORT",to_string(g.doubleSupport)+"%");
+            section("State management");
+            add("COMMIT GAIT",walk.source ? target : "CREATE WALKING");
+            add("RETURN");
+            if (status.empty()) hud.objectLine = walk.valid ? target+"    "+phase+"    "+
+                (walk.frame.swing<0 ? "DOUBLE SUPPORT" : walk.frame.swing ? "RIGHT SWING" : "LEFT SWING")
+                : walk.problem;
+            hud.helpLine = "W/S: Select    A/D: Change    E: Activate    TAB: Panel    Q: Back";
+            if (walk.valid) hud.inlineDetails = {
+                string(120./walk.duration + .001 < g.stepsPerMinute ? "LIMITED    " : "NORM    ") +
+                    reading(120./walk.duration) + " steps/min    Cycle " + reading(walk.duration) + " s",
+                "Travel " + reading(walk.frame.progress) + " m    Scale " + reading(walk.scale) + " m/unit",
+                "Foot lift L/R   " + reading(100*walk.frame.lift[0]) + " / " + reading(100*walk.frame.lift[1]) + " cm",
+                "Cyan: Left    Amber: Right    Green: Planted" };
+            p.footerLine1 = "W/S: Select    A/D: Adjust    E: Activate    TAB: Hide    Q: Back";
+            p.footerLine2 = "Flat ground    Cadence limited by joint speeds    [12]: Commit";
+        }
         else if (page == Page::StateManager) {
             p.panelContextLine = string(name()) + " - FSM STATE MANAGER";
             list.heading = "State management";
@@ -2751,7 +3025,10 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             section("State configuration");
             add("DEFAULT ARTICULATION", behaviors[behaviorIndex].inheritIdle ? "IDLE + OVERRIDES" : "REST + OVERRIDES");
             add("BEHAVIOR / TRACKING");
-            add("STATE TRANSITIONS", "RESERVED");
+            if (skeletonType() == vitru::LinkedSkeleton::FrameZ50)
+                add("PROCEDURAL LOCOMOTION", behaviorIndex ? (behaviors[behaviorIndex].gait.authored ?
+                    "EDIT" : "SET UP") : "WALKING");
+            else add("STATE TRANSITIONS", "RESERVED");
             add("PREVIEW STATE");
             section("Project management");
             add("SAVE LINKED_PARTICLE PROJECT");

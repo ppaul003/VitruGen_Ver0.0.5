@@ -264,73 +264,9 @@ namespace vitru {
         }
         if (!mask) return 0;
 
-        // Work in the sagittal YZ plane using the actual IDLE pivots. The knee
-        // servo has finite length, so treating its two hinges as one loses reach.
-        struct YZ {
-            double y, z;
-            double norm2() const { return y*y + z*z; }
-            YZ turn(double a) const {
-                return { y*cos(a) - z*sin(a), y*sin(a) + z*cos(a) };
-            }
-        };
-        const auto rest = evaluate(make_float3(0.f), idle);
         auto solve = [&](double meters, States& pose) {
-            pose = idle;
             const double rise = meters / metersPerGridUnit;
-            for (int side = 0; side < 2; ++side) {
-                if (!(mask & (1 << side))) continue;
-                const int hip = hips[side], foot = hip + 3;
-                auto segment = [&](int i) {
-                    const auto v = rest[i+1].pivot - rest[i].pivot;
-                    return YZ{v.y, v.z};
-                };
-                const YZ a = segment(hip), b = segment(hip+1), c = segment(hip+2);
-                const auto span = rest[foot].pivot - rest[hip].pivot;
-                const YZ goal{span.y + rise, span.z};
-                if (goal.y >= 0 || a.norm2() < 1.e-14 || c.norm2() < 1.e-14) return false;
-                const auto& cfg = settings[side];
-                const double sign = cfg.reverse ? -1. : 1.;
-                const double share = cfg.kneeAPercent * .01;
-                auto reach = [&](double bend) {
-                    const YZ mid = b.turn(bend * share), end = c.turn(bend);
-                    return YZ{a.y + mid.y + end.y, a.z + mid.z + end.z};
-                };
-                // First reachable bend on the requested branch, then align the
-                // hip with the target and cancel the accumulated pitch at the foot.
-                double lo = 0, hi = 0;
-                for (int i = 1; i <= 72; ++i) {
-                    hi = sign * i * 3.141592653589793 / 72;
-                    if (reach(hi).norm2() <= goal.norm2()) break;
-                    lo = hi;
-                }
-                if (lo == hi) return false;
-                for (int i = 0; i < 26; ++i) {
-                    const double mid = .5 * (lo + hi);
-                    if (reach(mid).norm2() > goal.norm2()) lo = mid;
-                    else hi = mid;
-                }
-                const auto r = reach(hi);
-                const double pitch = atan2(r.y*goal.z - r.z*goal.y, r.y*goal.y + r.z*goal.z);
-                const double delta[] = {pitch, hi * share, hi * (1.-share), -pitch-hi};
-                for (int j = hip; j <= foot; ++j) {
-                    auto& q = pose[j].atAxis(0, nodes[j].offset.axis);
-                    const auto axis = nodes[j].revoluteAxes()[0];
-                    const float value = float(q.position + delta[j-hip]);
-                    if (value < axis.lower || value > axis.upper) return false;
-                    q.position = q.target = value;
-                }
-            }
-            // Refuse an incompatible (e.g. out-of-plane) rig rather than let
-            // joints slide the planted foot. Validate using the renderer's FK.
-            const auto checkPose = evaluate(make_float3(0.f), pose);
-            for (int side = 0; side < 2; ++side) if (mask & (1 << side)) {
-                const int foot = hips[side]+3;
-                auto drift = checkPose[foot].center - rest[foot].center;
-                drift.y -= float(rise);
-                if (length(drift) * metersPerGridUnit > .0001 ||
-                    fabs(dot(checkPose[foot].orientation, rest[foot].orientation)) < .999999f) return false;
-            }
-            return true;
+            return solveLegTargets(pose, idle, settings, mask, { rise,rise }, {}, metersPerGridUnit);
         };
         States trial;
         if (solve(limit, trial)) { out = trial; return limit; }
@@ -342,6 +278,128 @@ namespace vitru {
             else limit = mid;
         }
         return low;
+    }
+
+    GaitFrame gaitFrame(const GaitSettings& g, double phase) {
+        GaitFrame f;
+        const double t = std::clamp(phase, 0., 1.) * 2.;
+        const int half = t < 1. ? 0 : 1;
+        const int lead = g.rightFirst ? 1 : 0, moving = lead ^ half;
+        const double length = (g.backward ? -.01 : .01) * g.stepCm;
+        const double margin = g.doubleSupport * .005;
+        const double u = std::clamp((t - half - margin) / (1.-2.*margin),0.,1.);
+        const auto smooth = [](double v) { return v*v*v*(10.+v*(-15.+6.*v)); };
+        const double swing = smooth(u);
+        if (g.loop) {
+            // Constant-speed root, alternating stationary supports. The
+            // closing pose matches phase zero translated by two steps.
+            f.progress = length*t;
+            f.footZ[moving] = length*(half - .5 + 2.*swing);
+            f.footZ[1-moving] = length*(half + .5);
+        }
+        else {
+            // Start and finish with feet together. Move the root between
+            // the feet as the lead leg steps and the trailing leg closes.
+            f.progress = length * smooth(t*.5);
+            f.footZ[moving] = length*swing;
+            f.footZ[1-moving] = length*half;
+        }
+        if (u > 0. && u < 1.) {
+            f.swing = moving;
+            const double arc = 4.*u*(1.-u);
+            f.lift[moving] = .01*g.clearanceCm*arc*arc*arc;
+        }
+        return f;
+    }
+
+    bool LinkedParticleAsset::solveGait(States& out, const States& rest, const GaitSettings& g,
+        const GaitFrame& frame, double scale) const {
+        if (skeletonType()!=LinkedSkeleton::FrameZ50 || !(scale>0) || !std::isfinite(scale)) return false;
+        std::array<double,2> rise{}, forward{};
+        for (int side=0; side<2; ++side) {
+            const int hip = side ? Z50RightThigh : Z50LeftThigh;
+            for (int j=hip; j<=hip+3; ++j)
+                if (!nodes[j].enabled || !nodes[j].revoluteAxes()[0].enabled) return false;
+            rise[side] = (.01*g.crouchCm + frame.lift[side])/scale;
+            forward[side] = (frame.footZ[side]-frame.progress)/scale;
+        }
+        States trial;
+        if (!solveLegTargets(trial,rest,suspension,3,rise,forward,scale)) return false;
+        out = trial;
+        return true;
+    }
+
+    bool LinkedParticleAsset::solveLegTargets(States& pose, const States& idle, const LegPair& settings,
+        int mask, const std::array<double,2>& rise, const std::array<double,2>& forward,
+        double metersPerGridUnit) const {
+        const int hips[] = { Z50LeftThigh, Z50RightThigh };
+        // Work in the sagittal YZ plane using the actual IDLE pivots. The knee
+        // servo has finite length, so treating its two hinges as one loses reach.
+        struct YZ {
+            double y, z;
+            double norm2() const { return y*y + z*z; }
+            YZ turn(double a) const {
+                return { y*cos(a) - z*sin(a), y*sin(a) + z*cos(a) };
+            }
+        };
+        const auto rest = evaluate(make_float3(0.f), idle);
+        pose = idle;
+        for (int side = 0; side < 2; ++side) {
+            if (!(mask & (1 << side))) continue;
+            const int hip = hips[side], foot = hip + 3;
+            auto segment = [&](int i) {
+                const auto v = rest[i+1].pivot - rest[i].pivot;
+                return YZ{v.y, v.z};
+            };
+            const YZ a = segment(hip), b = segment(hip+1), c = segment(hip+2);
+            const auto span = rest[foot].pivot - rest[hip].pivot;
+            const YZ goal{span.y + rise[side], span.z + forward[side]};
+            if (goal.norm2() > std::pow(std::sqrt(a.norm2()) + std::sqrt(b.norm2()) + std::sqrt(c.norm2()),2) + 1.e-11 ||
+                goal.y >= 0 || a.norm2() < 1.e-14 || c.norm2() < 1.e-14) return false;
+            const auto& cfg = settings[side];
+            const double sign = cfg.reverse ? -1. : 1.;
+            const double share = cfg.kneeAPercent * .01;
+            auto reach = [&](double bend) {
+                const YZ mid = b.turn(bend * share), end = c.turn(bend);
+                return YZ{a.y + mid.y + end.y, a.z + mid.z + end.z};
+            };
+            // First reachable bend on the requested branch, then align the
+            // hip with the target and cancel the accumulated pitch at the foot.
+            double lo = 0, hi = 0;
+            for (int i = 1; i <= 72; ++i) {
+                hi = sign * i * 3.141592653589793 / 72;
+                if (reach(hi).norm2() <= goal.norm2()) break;
+                lo = hi;
+            }
+            if (lo == hi) return false;
+            for (int i = 0; i < 26; ++i) {
+                const double mid = .5 * (lo + hi);
+                if (reach(mid).norm2() > goal.norm2()) lo = mid;
+                else hi = mid;
+            }
+            const auto r = reach(hi);
+            const double pitch = atan2(r.y*goal.z - r.z*goal.y, r.y*goal.y + r.z*goal.z);
+            const double delta[] = {pitch, hi * share, hi * (1.-share), -pitch-hi};
+            for (int j = hip; j <= foot; ++j) {
+                auto& q = pose[j].atAxis(0, nodes[j].offset.axis);
+                const auto axis = nodes[j].revoluteAxes()[0];
+                const float value = float(q.position + delta[j-hip]);
+                if (value < axis.lower || value > axis.upper) return false;
+                q.position = q.target = value;
+            }
+        }
+        // Refuse an incompatible (e.g. out-of-plane) rig rather than let
+        // joints slide the planted foot. Validate using the renderer's FK.
+        const auto checkPose = evaluate(make_float3(0.f), pose);
+        for (int side = 0; side < 2; ++side) if (mask & (1 << side)) {
+            const int foot = hips[side]+3;
+            auto drift = checkPose[foot].center - rest[foot].center;
+            drift.y -= float(rise[side]);
+            drift.z -= float(forward[side]);
+            if (length(drift) * metersPerGridUnit > .0001 ||
+                fabs(dot(checkPose[foot].orientation, rest[foot].orientation)) < .999999f) return false;
+        }
+        return true;
     }
 
     LinkedProgress linkedProgress(const LinkedParticleAsset& asset) {
@@ -533,6 +591,20 @@ namespace vitru {
                     entry["name"] = J(state.name);
                     entry["inheritIdle"] = J(state.inheritIdle);
                     entry["tracking"] = encodeTracking(state.tracking);
+                    if (state.gait.authored) {
+                        check(state.id != 0 && a.skeletonType()==LinkedSkeleton::FrameZ50, "Invalid gait state");
+                        const auto& g = state.gait;
+                        J walk = J::object();
+                        walk["loop"] = J(g.loop);
+                        walk["backward"] = J(g.backward);
+                        walk["rightFirst"] = J(g.rightFirst);
+                        walk["stepCm"] = num(g.stepCm);
+                        walk["clearanceCm"] = num(g.clearanceCm);
+                        walk["crouchCm"] = num(g.crouchCm);
+                        walk["stepsPerMinute"] = num(g.stepsPerMinute);
+                        walk["doubleSupport"] = num(g.doubleSupport);
+                        entry["gait"] = move(walk);
+                    }
                     for (const auto& item : state.pose) {
                         J channel = J::array();
                         for (int k : item.first) channel.push(num(k));
@@ -567,6 +639,8 @@ namespace vitru {
                 }
                 root["legSuspension"] = move(legs);
             }
+            for (const auto& state : a.behaviors)
+                if (state.gait.authored) root["version"] = num(6);
             root["nodes"] = std::move(list);
             return root;
         }
@@ -617,7 +691,7 @@ namespace vitru {
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
             check(parsed.success && str(root, "schema") == "anaheim.vitrugen.linked-particle" &&
-                integer(root, "version", 1, 5) >= 1, "Unsupported VLPA");
+                integer(root, "version", 1, 6) >= 1, "Unsupported VLPA");
             const auto kind = str(root, "skeleton");
             check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
             return root;
@@ -626,7 +700,7 @@ namespace vitru {
             const auto root = header(dir);
             const auto kind = str(root, "skeleton");
             Rig a(kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest);
-            const int version = integer(root, "version", 1, 5);
+            const int version = integer(root, "version", 1, 6);
             auto readTracking = [](const J* idle, IdleSettings& cfg) {
                 cfg.width = integer(*idle, "width", 5, 60);
                 cfg.height = integer(*idle, "height", 5, 45);
@@ -639,7 +713,8 @@ namespace vitru {
                 cfg.follow = flag(*idle, "follow");
                 cfg.authored = true;
             };
-            if (version == 5) {
+            if (version == 6) check(kind == "FRAME_Z50", "Invalid locomotion template");
+            if (version == 5 || (version == 6 && root.find("legSuspension"))) {
                 const auto& legs = get(root, "legSuspension");
                 check(kind == "FRAME_Z50" && legs.isArray() && legs.arrayItems().size() == 2,
                     "Invalid FRAME_Z50 suspension");
@@ -676,6 +751,19 @@ namespace vitru {
                     check(!a.behaviors.empty() || (state.id == 0 && state.name == "IDLE" &&
                         !state.inheritIdle), "Missing IDLE root");
                     readTracking(&get(entry, "tracking"), state.tracking);
+                    if (const auto* walk = entry.find("gait")) {
+                        check(version==6 && state.id!=0, "Invalid locomotion state");
+                        auto& g = state.gait;
+                        g.authored = true;
+                        g.loop = flag(*walk,"loop");
+                        g.backward = flag(*walk,"backward");
+                        g.rightFirst = flag(*walk,"rightFirst");
+                        g.stepCm = integer(*walk,"stepCm",10,400);
+                        g.clearanceCm = integer(*walk,"clearanceCm",5,120);
+                        g.crouchCm = integer(*walk,"crouchCm",5,80);
+                        g.stepsPerMinute = integer(*walk,"stepsPerMinute",10,120);
+                        g.doubleSupport = integer(*walk,"doubleSupport",0,50);
+                    }
                     const auto& pose = get(entry, "pose");
                     check(pose.isArray(), "Invalid pose");
                     for (const auto& item : pose.arrayItems()) {
