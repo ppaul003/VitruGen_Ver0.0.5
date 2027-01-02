@@ -1901,6 +1901,17 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
     if (operation || naming.isActive()) return true;
     const auto a = e.action;
     if (active() && page == Page::Sandbox) {
+        auto restart = [&](bool gyro, int gravity, bool springs, double stroke, int drop) {
+            vitru::LinkedSandbox trial;
+            if (!trial.spawn(*this, 2*sandbox->halfBox, gyro, gravity, sandbox->uniformScale,
+                    stroke, springs, drop)) {
+                status = "OUTSIDE BOX";
+                return;
+            }
+            status = trial.compression + .0001 < stroke ? "IK / TRAVEL LIMIT" : "";
+            *sandbox = std::move(trial);
+            if ((row == 6 && !sandbox->springAvailable()) || (row == 8 && sandbox->rig)) row = 1;
+        };
         if (a == Action::Back) {
             sandbox.reset();
             resetPose();
@@ -1914,37 +1925,42 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         else if (a == Action::Toggle) panel = !panel;
         else if (a == Action::Previous || a == Action::Next) {
             if (panel) {
-                if (suspensionEnabled() && !sandbox->running) {
-                    const int index = row == 6 ? 2 : row;
-                    const int next = (index + (a == Action::Next ? 1 : 2)) % 3;
-                    row = next == 2 ? 6 : next;
-                }
-                else row = 1 - row;
+                auto selectable = [&](int index) {
+                    if (index <= 1) return true;
+                    if (sandbox->running || !suspensionEnabled()) return false;
+                    if (index == 6) return sandbox->springAvailable();
+                    if (index == 8) return !sandbox->rig;
+                    return index == 7;
+                };
+                do {
+                    row = (row + (a == Action::Next ? 1 : 8)) % 9;
+                } while (!selectable(row));
             }
         }
         else if (a == Action::Option0) {
-            sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro, sandbox->preset, sandbox->uniformScale, sandbox->compression);
+            restart(!sandbox->gyro, sandbox->preset, sandbox->springRequested, sandbox->compression, sandbox->dropIndex);
         }
         else if (a == Action::Activate || a == Action::Decrease || a == Action::Increase) {
+            const int direction = a == Action::Decrease ? -1 : 1;
             if (panel && row == 0) {
-                // Always compare presets from the same height, at rest and paused.
-                const int direction = a == Action::Decrease ? -1 : 1;
-                sandbox->spawn(*this, 2 * sandbox->halfBox, sandbox->gyro, sandbox->preset + direction, sandbox->uniformScale, sandbox->compression);
+                restart(sandbox->gyro, sandbox->preset + direction, sandbox->springRequested,
+                    sandbox->compression, sandbox->dropIndex);
             }
             else if (panel && row == 6) {
-                // A manual stroke is a new paused drop. Never change geometry mid-step.
+                restart(sandbox->gyro, sandbox->preset, !sandbox->rig, 0, sandbox->dropIndex);
+            }
+            else if (panel && row == 7) {
+                // E repeats the current drop, including its scale and gravity.
+                restart(sandbox->gyro, sandbox->preset, sandbox->springRequested, sandbox->compression,
+                    sandbox->dropIndex + (a == Action::Activate ? 0 : direction));
+            }
+            else if (panel && row == 8) {
                 const double request = a == Action::Activate ? 0. :
-                    (std::max)(0., sandbox->compression + (a == Action::Increase ? .05 : -.05));
-                vitru::LinkedSandbox trial;
-                if (trial.spawn(*this, 2*sandbox->halfBox, sandbox->gyro, sandbox->preset,
-                        sandbox->uniformScale, request)) {
-                    status = trial.compression + .0001 < request ? "IK / TRAVEL LIMIT" : "";
-                    *sandbox = std::move(trial);
-                }
-                else status = "OUTSIDE BOX";
+                    (std::max)(0., sandbox->compression + direction * .05);
+                restart(sandbox->gyro, sandbox->preset, false, request, sandbox->dropIndex);
             }
             else {
-                if (row == 6) row = 1;
+                if (row >= 6) row = 1;
                 sandbox->running = !sandbox->running;
             }
         }
@@ -2112,7 +2128,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     const float zoom = frame.particleWorkspaceZs / 256.f;
     // Keep the previous 45-degree framing while matching the shader's FOV.
     const float framing = std::tan(22.5f * .01745329252f) / std::tan(fov * .00872664626f);
-    const float distance = (dropping ? float(3.15 * sandbox->height) :
+    const float distance = (dropping ? float(3.15 * sandbox->viewHeight) :
         setup ? box * 1.65f : .56f) * zoom * framing;
     if (cockpit) {
         glRotatef(180, 0, 1, 0);
@@ -2125,7 +2141,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         glRotatef(frame.phiRad * 57.29578f, 1, 0, 0);
         glRotatef(frame.thetaRad * 57.29578f, 0, 1, 0);
     }
-    if (dropping) glTranslatef(0, float(sandbox->halfBox - .86 * sandbox->height), 0);
+    if (dropping) glTranslatef(0, float(sandbox->halfBox - .86 * sandbox->viewHeight), 0);
     else if (!setup) glTranslatef(0, -origin.y, -origin.z);
     glEnable(GL_DEPTH_TEST);
     renderer.displayWorkspaceGrid3D();
@@ -2148,7 +2164,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
         // Keep a world-space reference even when the orbit camera fits the scaled body.
         const float floorY = -box * .5f;
         constexpr float meter = 1.f / float(vitru::LinkedSandbox::metersPerUnit);
-        const float span = (std::min)(-floorY, 1.5f * float(sandbox->height));
+        const float span = (std::min)(-floorY, 1.5f * float(sandbox->viewHeight));
         const int ticks = int(span / meter);
         glDisable(GL_BLEND);
         glBegin(GL_LINES);
@@ -2589,13 +2605,28 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             section("Projectile Analysis:");
             list.rows.push_back({ "[6]: FIRE PROJECTILE", "LOCKED", false, false });
             if (suspensionEnabled()) {
-                section("Suspension / fixed pose");
-                list.rows.push_back({ "[7]: MANUAL COMPRESSION", reading(test.compression) + " m" +
-                    (test.running ? " / PAUSE TO EDIT" : ""), !test.running, row == 6 });
-                if (row == 6) {
-                    p.footerLine1 = "A/D: 5 cm    E: Reset stroke    Editing restarts drop paused";
-                    hud.helpLine = "Manual IK only    " + status;
+                section("Suspension / drop test");
+                const bool paused = !test.running;
+                const string response = test.rig ? "SPRING" : test.springAvailable() ? "FIXED" :
+                    !test.gyro ? "FIXED / GYRO OFF" : "FIXED / CHECK MODE OR AXES";
+                list.rows.push_back({ "[7]: RESPONSE", response, paused && test.springAvailable(), row == 6 });
+                list.rows.push_back({ "[8]: DROP HEIGHT", (test.dropIndex ? "" : string("AUTO / ")) +
+                    reading(test.startGap) + " m", paused, row == 7 });
+                if (test.rig) {
+                    for (int i = 0; i < 2; ++i) {
+                        const auto& leg = test.legs[i];
+                        const string info = !leg.travel ? "RIGID" :
+                            reading(100*leg.stroke) + " cm / peak " + reading(100*leg.peak) +
+                            " cm / " + reading(.001*leg.force) + " kN" + (leg.hitStop ? " / STOP" : "");
+                        list.rows.push_back({ i ? "RIGHT" : "LEFT", info, false, false });
+                    }
                 }
+                else list.rows.push_back({ "[9]: MANUAL COMPRESSION", reading(test.compression) + " m", paused, row == 8 });
+                p.footerLine2 = paused ? "A/D: Change    [8] E: Repeat drop    Changes reset preview" :
+                    "Pause to edit    Green dots: Contacts    STOP: Travel limit reached";
+                if (row == 8) hud.helpLine = "Manual IK    A/D: 5 cm    E: Reset    " + status;
+                if (row == 7) hud.helpLine = "A/D: Drop height    E: Restart paused    Q: Exit preview";
+                if (row == 6) hud.helpLine = "A/D or E: Spring / fixed pose    Q: Exit preview";
             }
         }
         else if (suspensionPage()) {
@@ -2656,7 +2687,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 add("PREVIEW SUSPENSION");
                 add("COMMIT SUSPENSION");
                 add("RETURN TO CONFIGURATION");
-                p.footerLine2 = "Manual IK only    [11]: Commit    Layer 2 [3]: Save project";
+                p.footerLine2 = "[11]: Commit    Layer 2 [10]: Drop test    [3]: Save project";
                 double kg = 0;
                 for (const auto& n : nodes) if (n.enabled) kg += n.mass;
                 const double load = .5*kg*9.80665;
@@ -2667,7 +2698,7 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 hud.inlineDetails = { "Earth estimate / equal support",
                     "Per leg " + reading(load/1000.) + " kN",
                     "Static sag L " + sag(suspensionDraft[0]) + "   R " + sag(suspensionDraft[1]),
-                    "Spring dynamics pending" };
+                    "Sandbox springs: PASSIVE / HYBRID + gyro ON" };
             }
         }
         else if (page == Page::StateManager) {
