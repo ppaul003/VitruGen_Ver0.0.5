@@ -49,6 +49,17 @@ namespace vitru {
         int turnRate = 35, sway = 1, period = 4;
         bool follow = true;
         int arm = 0; // off, right, left, both
+        bool pelvisYaw = false; // optional, legacy projects keep chest tracking
+    };
+    // Unwrapped yaw in degrees, relative to the selected state's starting pose.
+    struct PelvisTurn {
+        double torso = 0, lowerBody = 0;
+        bool following = false;
+        double twist() const { return torso - lowerBody; }
+        // Twist limits are derived from counter-rotation of the actual pelvis
+        // joint. Following latches only on reaching either mechanical stop.
+        void advance(double desired, double minTwist, double maxTwist,
+            double servoSpeed, double followSpeed, bool follow, double dt);
     };
 
     // Node, sub-link slot (-1 for the body joint), axis (XYZ or slide).

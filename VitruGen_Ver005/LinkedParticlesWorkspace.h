@@ -111,7 +111,11 @@ private:
         float yawHold = 0, pitchHold = 0;
         float3 headDirection{0,0,1};
         float yaw = 0, pitch = 0, heading = 0, quiet = 0, time = 0;
+        float pelvisNeutral = 0;
+        vitru::PelvisTurn waist;
     } aim;
+    bool pelvisYawMode() const;
+    bool pelvisYawReady() const;
     float3 sightAxis() const;
     void tickIdle(float dt);
     void drawReticle(int width, int height) const;

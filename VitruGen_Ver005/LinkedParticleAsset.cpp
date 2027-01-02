@@ -280,6 +280,37 @@ namespace vitru {
         return low;
     }
 
+    void PelvisTurn::advance(double desired, double minTwist, double maxTwist,
+        double servoSpeed, double followSpeed, bool follow, double dt) {
+        if (!std::isfinite(desired) || !std::isfinite(dt) || !(dt > 0) ||
+            !(servoSpeed > 0) || !(followSpeed > 0) ||
+            minTwist > 0 || maxTwist < 0) return;
+        if (!follow) following = false;
+        constexpr double eps = .001; // degrees
+        const double step = servoSpeed * dt;
+        const double oldTwist = twist();
+        // Lower-body heading is fixed until the torso actually reaches a stop.
+        // When latched, realign towards the *current* torso, preserving the
+        // sight bearing as far as the available waist stroke allows.
+        if (following) {
+            const double lowerStep = (std::min)(servoSpeed, followSpeed) * dt;
+            lowerBody += std::clamp(torso-lowerBody, -lowerStep, lowerStep);
+        }
+        // Enforce both joint position and joint speed. A quick input reversal
+        // during follow must not accelerate the relative hinge past its rating.
+        const double nextMin = (std::max)(minTwist, oldTwist-step);
+        const double nextMax = (std::min)(maxTwist, oldTwist+step);
+        torso += std::clamp(desired-torso, -step, step);
+        torso = std::clamp(torso, lowerBody+nextMin, lowerBody+nextMax);
+        const double t = twist();
+        if (!following && follow &&
+            ((t >= maxTwist-eps && desired-lowerBody >= maxTwist-eps && desired > lowerBody) ||
+             (t <= minTwist+eps && desired-lowerBody <= minTwist+eps && desired < lowerBody)))
+            following = true;
+        if (following && std::abs(desired-torso)<eps && std::abs(t)<eps)
+            following = false; // require a new stop before another realignment
+    }
+
     GaitFrame gaitFrame(const GaitSettings& g, double phase) {
         GaitFrame f;
         const double t = std::clamp(phase, 0., 1.) * 2.;
@@ -495,6 +526,7 @@ namespace vitru {
             out["period"] = num(cfg.period);
             out["arm"] = num(cfg.arm);
             out["follow"] = J(cfg.follow);
+            if (cfg.pelvisYaw) out["pelvisYaw"] = J(true);
             return out;
         }
         J encode(const Rig& a) {
@@ -711,6 +743,7 @@ namespace vitru {
                 cfg.period = integer(*idle, "period", 2, 12);
                 cfg.arm = integer(*idle, "arm", 0, 3);
                 cfg.follow = flag(*idle, "follow");
+                if (idle->find("pelvisYaw")) cfg.pelvisYaw = flag(*idle,"pelvisYaw");
                 cfg.authored = true;
             };
             if (version == 6) check(kind == "FRAME_Z50", "Invalid locomotion template");

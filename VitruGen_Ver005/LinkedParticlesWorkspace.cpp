@@ -712,7 +712,7 @@ int LinkedParticlesWorkspace::rowCount() const {
     case Page::Gait: return 13;
     case Page::StateManager: return 11;
     case Page::StatePose: return 12;
-    case Page::Tracking: return 11;
+    case Page::Tracking: return 12;
     case Page::Joint: return 4;
     case Page::Mesh: return 5;
     case Page::Configure: return 10;
@@ -760,6 +760,11 @@ bool LinkedParticlesWorkspace::available(int i) const {
         if (i == 1) return behaviors.size() < vitru::maxBehaviors && nextBehaviorId < 1000000000;
         if (i == 2 || i == 3) return behaviorIndex != 0;
         if (i == 6) return skeletonType() == vitru::LinkedSkeleton::FrameZ50;
+        return true;
+    }
+    if (page == Page::Tracking) {
+        if (i == 9) return skeletonType() == vitru::LinkedSkeleton::FrameZ50;
+        if (i == 3 && pelvisYawMode()) return false; // no timer-driven follow
         return true;
     }
     if (page == Page::StatePose) {
@@ -1176,6 +1181,7 @@ void LinkedParticlesWorkspace::startStatePreview() {
     applyPose(behaviorIndex);
     aim.yaw = aim.yawHold = angle(Chest, 1);
     aim.pitch = aim.pitchHold = angle(Chest, 0);
+    if (pelvisYawMode()) aim.pelvisNeutral = angle(Z50Pelvis,1);
     aim.running = true;
     panel = false;
 }
@@ -1309,6 +1315,7 @@ void LinkedParticlesWorkspace::adjustIdle(int d) {
     case 6: idle.arm = (idle.arm + d + 4) % 4; break;
     case 7: idle.sway = std::clamp(idle.sway + d, 0, 5); break;
     case 8: idle.period = std::clamp(idle.period + d, 2, 12); break;
+    case 9: idle.pelvisYaw = !idle.pelvisYaw; break;
     default: return;
     }
     idle.authored = true;
@@ -1317,6 +1324,23 @@ void LinkedParticlesWorkspace::adjustIdle(int d) {
 
 float LinkedParticlesWorkspace::angle(int id, int k) const {
     return states[id].atAxis(k, nodes[id].offset.axis).position / vgjoint::rad;
+}
+
+bool LinkedParticlesWorkspace::pelvisYawMode() const {
+    return skeletonType() == vitru::LinkedSkeleton::FrameZ50 && tracking().pelvisYaw;
+}
+
+bool LinkedParticlesWorkspace::pelvisYawReady() const {
+    if (!pelvisYawMode()) return false;
+    const auto& p = nodes[Z50Pelvis];
+    const auto axes = p.revoluteAxes();
+    // Root yaw is about COM/MASTER's centerline. A displaced pivot would
+    // translate the lower body as it counter-rotates. Keep that rig in the
+    // original controller until pivot compensation is implemented.
+    return p.enabled && p.parent == Master && p.motion == ParticleMotion3D::Kinematic &&
+        axes[1].enabled && axes[1].maxSpeed > 0 &&
+        std::abs(p.offset.joint.x) < 1.e-5f && std::abs(p.offset.joint.z) < 1.e-5f &&
+        (!axes[2].enabled || std::abs(angle(Z50Pelvis,2)) < .001f);
 }
 
 float3 LinkedParticlesWorkspace::sightAxis() const {
@@ -1345,23 +1369,42 @@ void LinkedParticlesWorkspace::tickIdle(float dt) {
         return state.target / rad;
     };
     const bool z50 = skeletonType() == vitru::LinkedSkeleton::FrameZ50;
-    const float want = aim.yaw - aim.heading;
-    const float local = drive(1, aim.yawTrack ? want : aim.yawHold);
-    const float twist = angle(Chest,1);
-    const bool caught = std::abs(want - twist) < .05f;
-    if (z50 && idle.follow && aim.yawTrack) {
-        // Turn on reaching a stop. Once centered, unwind at a speed the
-        // chest can cancel so that the sight stays on the original bearing.
-        const bool limit = std::abs(want - local) > .01f && std::abs(local - twist) < .05f;
-        if (limit || (caught && aim.quiet * 1000 >= idle.delayMs)) {
-            float speed = float(idle.turnRate);
-            if (!limit && limits[1].enabled) speed = std::min(speed, limits[1].maxSpeed / rad);
-            aim.heading += std::clamp(want, -speed * dt, speed * dt);
-            drive(1, aim.yaw - aim.heading);
+    if (pelvisYawMode()) {
+        if (pelvisYawReady() && (aim.yawTrack || aim.waist.following)) {
+            const auto axis = nodes[Z50Pelvis].revoluteAxes()[1];
+            const double desired = double(aim.yaw)-aim.yawHold;
+            aim.waist.advance(desired, aim.pelvisNeutral-axis.upper/rad,
+                aim.pelvisNeutral-axis.lower/rad, axis.maxSpeed/rad,
+                idle.turnRate, idle.follow, dt);
+            aim.heading = float(aim.waist.torso);
+            auto& q = states[Z50Pelvis].atAxis(1,nodes[Z50Pelvis].offset.axis);
+            // Apply the two coordinated targets in the same tick so that
+            // the planted lower body does not lag the counter-rotation.
+            q.position = q.target = std::clamp(float((aim.pelvisNeutral-aim.waist.twist())*rad),
+                axis.lower,axis.upper);
+            if (!aim.waist.following && std::abs(desired-aim.waist.torso)<.001)
+                aim.yawTrack = false;
         }
     }
-    aim.yawHold = twist;
-    if (caught && (!idle.follow || !z50 || std::abs(want) < .05f)) aim.yawTrack = false;
+    else {
+        const float want = aim.yaw - aim.heading;
+        const float local = drive(1, aim.yawTrack ? want : aim.yawHold);
+        const float twist = angle(Chest,1);
+        const bool caught = std::abs(want - twist) < .05f;
+        if (z50 && idle.follow && aim.yawTrack) {
+            // Turn on reaching a stop. Once centered, unwind at a speed the
+            // chest can cancel so that the sight stays on the original bearing.
+            const bool limit = std::abs(want - local) > .01f && std::abs(local - twist) < .05f;
+            if (limit || (caught && aim.quiet * 1000 >= idle.delayMs)) {
+                float speed = float(idle.turnRate);
+                if (!limit && limits[1].enabled) speed = std::min(speed, limits[1].maxSpeed / rad);
+                aim.heading += std::clamp(want, -speed * dt, speed * dt);
+                drive(1, aim.yaw - aim.heading);
+            }
+        }
+        aim.yawHold = twist;
+        if (caught && (!idle.follow || !z50 || std::abs(want) < .05f)) aim.yawTrack = false;
+    }
     if (aim.pitchTrack) {
         aim.pitchHold = drive(0, aim.pitch);
         if (std::abs(aim.pitchHold - angle(Chest,0)) < .1f) aim.pitchTrack = false;
@@ -2001,9 +2044,9 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
     else if (page == Page::StateManager) manageState(s);
     else if (page == Page::StatePose) poseCommand(s);
     else if (page == Page::Tracking) {
-        if (row == 9) startStatePreview();
-        else if (row == 10) back(s);
-        else if (row == 5 || row == 6) adjustIdle(1);
+        if (row == 10) startStatePreview();
+        else if (row == 11) back(s);
+        else if (row == 5 || row == 6 || row == 9) adjustIdle(1);
     }
     else if (page == Page::Cases) {
         if (row == 1) loadRequested = true;
@@ -2197,7 +2240,7 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         const auto& idle = tracking();
         if (a == Action::Activate || a == Action::Back) {
             page = previewFromTracking ? Page::Tracking : Page::StateManager;
-            row = previewFromTracking ? 9 : 7;
+            row = previewFromTracking ? 10 : 7;
             applyPose(behaviorIndex);
             panel = true;
         }
@@ -3087,24 +3130,41 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
             add("VERTICAL", to_string(idle.height) + " DEG");
             add("EDGE THRESHOLD", to_string(idle.edge) + "%");
             section("Body orientation");
-            add("ALIGN DELAY", to_string(idle.delayMs) + " MS");
-            add("ROOT TURN", to_string(idle.turnRate) + " DEG/S");
-            add("LOWER BODY FOLLOW", idle.follow ? "ON" : "OFF");
+            add("ALIGN DELAY", pelvisYawMode() ? "CHEST MODE ONLY" : to_string(idle.delayMs) + " MS");
+            add(pelvisYawMode() ? "PELVIS REALIGN" : "ROOT TURN", to_string(idle.turnRate) + " DEG/S");
+            add("LOWER BODY FOLLOW", idle.follow ? (pelvisYawMode() ? "ON LIMIT" : "ON") : "OFF");
             static const char* arms[] = { "OFF", "RIGHT", "LEFT", "BOTH" };
             add("ARM TRACKING", arms[idle.arm]);
             section("Procedural animation");
             add("CHEST SWAY", to_string(idle.sway) + " DEG");
             add("SWAY PERIOD", to_string(idle.period) + " S");
+            add("TORSO YAW SOURCE", pelvisYawMode() ? "PELVIS" : "CHEST");
             add("PREVIEW STATE");
             add("RETURN TO STATE MANAGER");
             p.footerLine2 = "Preview: Mouse aim   TAB: Cockpit   LMB: Reset   Q: Stop";
             if (status.empty()) hud.objectLine = stateLabel() +
                 (nodes[Chest].revoluteAxes()[1].enabled ? "    Upper chest yaw" :
                     idle.follow && !isPlatform(Base) ? "    Chest Y off / root yaw" : "    Chest Y off / root held");
+            if (pelvisYawMode() && status.empty())
+                hud.objectLine = stateLabel() + (pelvisYawReady() ?
+                    "    Pelvis Y available / torso first" : "    PELVIS Y: check axis, pivot and roll");
             if (aim.running) {
                 hud.contextLine = "SUB-LAYER_14    " + stateLabel() + (aim.cockpit ? " / COCKPIT" : " / OBSERVER");
-                hud.objectLine = "ROOT " + to_string(int(round(aim.heading))) + "   CHEST Y " +
+                if (pelvisYawMode()) {
+                    const auto& w = aim.waist;
+                    hud.objectLine = "TORSO " + to_string(int(round(w.torso))) + "   PELVIS " +
+                        to_string(int(round(w.lowerBody))) + "   TWIST " + to_string(int(round(w.twist())));
+                    const string phase = !pelvisYawReady() ? "CHECK PELVIS Y" : w.following ?
+                        "REALIGN" : aim.yawTrack ? "TWIST / LIMIT" : "HOLD";
+                    hud.inlineDetails = { "WAIST CONTROL  /  " + phase,
+                        "Torso " + reading(w.torso) + " deg    Pelvis " + reading(w.lowerBody) + " deg",
+                        "Twist " + reading(w.twist()) + " deg    Joint Y " + reading(angle(Z50Pelvis,1)) + " deg",
+                        "Kinematic preview / no turning steps" };
+                }
+                else {
+                    hud.objectLine = "ROOT " + to_string(int(round(aim.heading))) + "   CHEST Y " +
                     to_string(int(round(angle(Chest,1)))) + "   CHEST X " + to_string(int(round(angle(Chest,0))));
+                }
                 const float y = (aim.yaw-aim.heading)*vgjoint::rad, x = aim.pitch*vgjoint::rad;
                 const float cosine = dot(aim.headDirection, make_float3(sinf(y)*cosf(x),-sinf(x),cosf(y)*cosf(x)));
                 hud.objectLine += "   HEAD ERROR " + to_string(int(round(acosf(std::clamp(cosine,-1.f,1.f))/vgjoint::rad))) + " DEG";
