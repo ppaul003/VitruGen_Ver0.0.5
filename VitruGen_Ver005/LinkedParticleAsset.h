@@ -94,6 +94,15 @@ namespace vitru {
             const LinkedJointState& state, float3* relativeOmega = nullptr) const;
     };
 
+    // Per-leg authored values. Length is physical travel, independent of the shell scale.
+    enum class SuspensionMode { Off, Passive, Active, Hybrid };
+    struct LegSuspension {
+        SuspensionMode mode = SuspensionMode::Off;
+        int stiffnessKNm = 1500, dampingPercent = 85, travelCm = 50, kneeAPercent = 50;
+        bool plant = true, level = true, ankle = true, reverse = false;
+    };
+    using LegPair = std::array<LegSuspension, 2>;
+
     struct LinkedParticleAsset {
         enum Id {
             Master, Chest, Neck, Head, LeftArm, RightArm, LeftHand, RightHand,
@@ -122,6 +131,15 @@ namespace vitru {
 
         std::vector<BehaviorState> behaviors{BehaviorState{}};
         int nextBehaviorId = 1;
+        LegPair suspension{};
+        bool suspensionAuthored = false;
+        bool suspensionEnabled() const {
+            return skeletonType() == LinkedSkeleton::FrameZ50 &&
+                (suspension[0].mode != SuspensionMode::Off || suspension[1].mode != SuspensionMode::Off);
+        }
+        // Starts at IDLE. Returns achieved vertical stroke in meters, limiting both sides together.
+        double compressLegs(States& out, const LegPair& settings, int legMask,
+            double requested, double metersPerGridUnit) const;
         BehaviorPose resolvedPose(int index) const;
         States jointPose(const BehaviorPose& pose) const;
         int slice = 0, height = 0;

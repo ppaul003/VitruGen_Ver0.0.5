@@ -245,6 +245,105 @@ namespace vitru {
         return result;
     }
 
+    double LinkedParticleAsset::compressLegs(States& out, const LegPair& settings,
+        int legMask, double requested, double metersPerGridUnit) const {
+        const States idle = jointPose(behaviors.front().pose);
+        out = idle;
+        if (skeletonType() != LinkedSkeleton::FrameZ50 || !(requested > 0) ||
+            !(metersPerGridUnit > 0) || !std::isfinite(requested) || !std::isfinite(metersPerGridUnit)) return 0;
+        const int hips[] = { Z50LeftThigh, Z50RightThigh };
+        int mask = 0;
+        double limit = requested;
+        for (int side = 0; side < 2; ++side) {
+            const auto& cfg = settings[side];
+            if (!(legMask & (1 << side)) || cfg.mode == SuspensionMode::Off) continue;
+            mask |= 1 << side;
+            limit = (std::min)(limit, .01 * cfg.travelCm);
+            for (int j = hips[side]; j <= hips[side]+3; ++j)
+                if (!nodes[j].enabled || !nodes[j].revoluteAxes()[0].enabled) return 0;
+        }
+        if (!mask) return 0;
+
+        // Work in the sagittal YZ plane using the actual IDLE pivots. The knee
+        // servo has finite length, so treating its two hinges as one loses reach.
+        struct YZ {
+            double y, z;
+            double norm2() const { return y*y + z*z; }
+            YZ turn(double a) const {
+                return { y*cos(a) - z*sin(a), y*sin(a) + z*cos(a) };
+            }
+        };
+        const auto rest = evaluate(make_float3(0.f), idle);
+        auto solve = [&](double meters, States& pose) {
+            pose = idle;
+            const double rise = meters / metersPerGridUnit;
+            for (int side = 0; side < 2; ++side) {
+                if (!(mask & (1 << side))) continue;
+                const int hip = hips[side], foot = hip + 3;
+                auto segment = [&](int i) {
+                    const auto v = rest[i+1].pivot - rest[i].pivot;
+                    return YZ{v.y, v.z};
+                };
+                const YZ a = segment(hip), b = segment(hip+1), c = segment(hip+2);
+                const auto span = rest[foot].pivot - rest[hip].pivot;
+                const YZ goal{span.y + rise, span.z};
+                if (goal.y >= 0 || a.norm2() < 1.e-14 || c.norm2() < 1.e-14) return false;
+                const auto& cfg = settings[side];
+                const double sign = cfg.reverse ? -1. : 1.;
+                const double share = cfg.kneeAPercent * .01;
+                auto reach = [&](double bend) {
+                    const YZ mid = b.turn(bend * share), end = c.turn(bend);
+                    return YZ{a.y + mid.y + end.y, a.z + mid.z + end.z};
+                };
+                // First reachable bend on the requested branch, then align the
+                // hip with the target and cancel the accumulated pitch at the foot.
+                double lo = 0, hi = 0;
+                for (int i = 1; i <= 72; ++i) {
+                    hi = sign * i * 3.141592653589793 / 72;
+                    if (reach(hi).norm2() <= goal.norm2()) break;
+                    lo = hi;
+                }
+                if (lo == hi) return false;
+                for (int i = 0; i < 26; ++i) {
+                    const double mid = .5 * (lo + hi);
+                    if (reach(mid).norm2() > goal.norm2()) lo = mid;
+                    else hi = mid;
+                }
+                const auto r = reach(hi);
+                const double pitch = atan2(r.y*goal.z - r.z*goal.y, r.y*goal.y + r.z*goal.z);
+                const double delta[] = {pitch, hi * share, hi * (1.-share), -pitch-hi};
+                for (int j = hip; j <= foot; ++j) {
+                    auto& q = pose[j].atAxis(0, nodes[j].offset.axis);
+                    const auto axis = nodes[j].revoluteAxes()[0];
+                    const float value = float(q.position + delta[j-hip]);
+                    if (value < axis.lower || value > axis.upper) return false;
+                    q.position = q.target = value;
+                }
+            }
+            // Refuse an incompatible (e.g. out-of-plane) rig rather than let
+            // joints slide the planted foot. Validate using the renderer's FK.
+            const auto checkPose = evaluate(make_float3(0.f), pose);
+            for (int side = 0; side < 2; ++side) if (mask & (1 << side)) {
+                const int foot = hips[side]+3;
+                auto drift = checkPose[foot].center - rest[foot].center;
+                drift.y -= float(rise);
+                if (length(drift) * metersPerGridUnit > .0001 ||
+                    fabs(dot(checkPose[foot].orientation, rest[foot].orientation)) < .999999f) return false;
+            }
+            return true;
+        };
+        States trial;
+        if (solve(limit, trial)) { out = trial; return limit; }
+        // Keep both feet level at the largest common legal stroke.
+        double low = 0;
+        for (int i = 0; i < 18; ++i) {
+            const double mid = .5 * (low + limit);
+            if (solve(mid, trial)) { low = mid; out = trial; }
+            else limit = mid;
+        }
+        return low;
+    }
+
     LinkedProgress linkedProgress(const LinkedParticleAsset& asset) {
         LinkedProgress result;
         result.multibody = !asset.nodes.empty() && std::all_of(asset.nodes.begin(), asset.nodes.end(),
@@ -424,7 +523,7 @@ namespace vitru {
                 }
                 list.push(move(v));
             }
-            if (a.nextBehaviorId > 1 || !a.behaviors.front().pose.empty()) {
+            if (a.suspensionAuthored || a.nextBehaviorId > 1 || !a.behaviors.front().pose.empty()) {
                 root["version"] = num(4);
                 root["nextBehaviorId"] = num(a.nextBehaviorId);
                 J table = J::array();
@@ -448,6 +547,25 @@ namespace vitru {
             else if (a.behaviors.front().tracking.authored) {
                 root["idle"] = encodeTracking(a.behaviors.front().tracking);
                 root["version"] = num(3);
+            }
+            if (a.suspensionAuthored) {
+                check(a.skeletonType() == LinkedSkeleton::FrameZ50, "Suspension requires FRAME_Z50");
+                root["version"] = num(5);
+                J legs = J::array();
+                for (const auto& l : a.suspension) {
+                    J v = J::object();
+                    v["mode"] = num(int(l.mode));
+                    v["stiffnessKNm"] = num(l.stiffnessKNm);
+                    v["dampingPercent"] = num(l.dampingPercent);
+                    v["travelCm"] = num(l.travelCm);
+                    v["kneeAPercent"] = num(l.kneeAPercent);
+                    v["reverse"] = J(l.reverse);
+                    v["plant"] = J(l.plant);
+                    v["level"] = J(l.level);
+                    v["ankle"] = J(l.ankle);
+                    legs.push(move(v));
+                }
+                root["legSuspension"] = move(legs);
             }
             root["nodes"] = std::move(list);
             return root;
@@ -499,7 +617,7 @@ namespace vitru {
             const auto parsed = parseJson(std::string(data.begin(), data.end()));
             const auto& root = parsed.value;
             check(parsed.success && str(root, "schema") == "anaheim.vitrugen.linked-particle" &&
-                integer(root, "version", 1, 4) >= 1, "Unsupported VLPA");
+                integer(root, "version", 1, 5) >= 1, "Unsupported VLPA");
             const auto kind = str(root, "skeleton");
             check(kind == "MS_TEST" || kind == "FRAME_Z50", "Unsupported skeleton");
             return root;
@@ -508,7 +626,7 @@ namespace vitru {
             const auto root = header(dir);
             const auto kind = str(root, "skeleton");
             Rig a(kind == "FRAME_Z50" ? LinkedSkeleton::FrameZ50 : LinkedSkeleton::MsTest);
-            const int version = integer(root, "version", 1, 4);
+            const int version = integer(root, "version", 1, 5);
             auto readTracking = [](const J* idle, IdleSettings& cfg) {
                 cfg.width = integer(*idle, "width", 5, 60);
                 cfg.height = integer(*idle, "height", 5, 45);
@@ -521,7 +639,26 @@ namespace vitru {
                 cfg.follow = flag(*idle, "follow");
                 cfg.authored = true;
             };
-            if (version == 4) {
+            if (version == 5) {
+                const auto& legs = get(root, "legSuspension");
+                check(kind == "FRAME_Z50" && legs.isArray() && legs.arrayItems().size() == 2,
+                    "Invalid FRAME_Z50 suspension");
+                for (int i = 0; i < 2; ++i) {
+                    auto& l = a.suspension[i];
+                    const auto& v = legs.arrayItems()[i];
+                    l.mode = SuspensionMode(integer(v, "mode", 0, 3));
+                    l.stiffnessKNm = integer(v, "stiffnessKNm", 500, 5000);
+                    l.dampingPercent = integer(v, "dampingPercent", 10, 150);
+                    l.travelCm = integer(v, "travelCm", 10, 150);
+                    l.kneeAPercent = integer(v, "kneeAPercent", 0, 100);
+                    l.reverse = flag(v, "reverse");
+                    l.plant = flag(v, "plant");
+                    l.level = flag(v, "level");
+                    l.ankle = flag(v, "ankle");
+                }
+                a.suspensionAuthored = true;
+            }
+            if (version >= 4) {
                 const auto& states = get(root, "behaviors");
                 check(states.isArray() && !states.arrayItems().empty() &&
                     states.arrayItems().size() <= maxBehaviors && !root.find("idle"), "Invalid behavior table");

@@ -696,6 +696,8 @@ int LinkedParticlesWorkspace::rowCount() const {
     if (arbiter->isWorkspaceConfiguration()) return ConfigurationRowCount;
     switch (page) {
     case Page::Cases: return 11;
+    case Page::Suspension: return 12;
+    case Page::LegMapping: return 11;
     case Page::StateManager: return 11;
     case Page::StatePose: return 12;
     case Page::Tracking: return 11;
@@ -717,6 +719,7 @@ bool LinkedParticlesWorkspace::available(int i) const {
         switch (i) {
         case ZPositionRow: case YPositionRow: case SaveProjectRow: case MultibodyRow: return true;
         case ClearAssetRow: return attachedNode() >= 0;
+        case SuspensionRow:
         case SandboxRow: return skeletonType() == vitru::LinkedSkeleton::FrameZ50 &&
             vitru::linkedProgress(*this).multibody;
         // Editors are reserved until their data can be authored.
@@ -727,6 +730,20 @@ bool LinkedParticlesWorkspace::available(int i) const {
     }
 
     const auto& node = nodes[selected];
+    if (page == Page::LegMapping) return i == 0 || i >= 5;
+    if (page == Page::Suspension) {
+        using Mode = vitru::SuspensionMode;
+        if (i < 2 || i >= 10) return true;
+        for (int k = 0; k < 2; ++k) {
+            if (!(legMask & (1 << k))) continue;
+            const auto mode = suspensionDraft[k].mode;
+            if (mode == Mode::Off) continue;
+            if (i < 4 && mode == Mode::Active) continue;
+            if (i >= 5 && i <= 7 && mode == Mode::Passive) continue;
+            return true;
+        }
+        return false;
+    }
     if (page == Page::StateManager) {
         if (i == 1) return behaviors.size() < vitru::maxBehaviors && nextBehaviorId < 1000000000;
         if (i == 2 || i == 3) return behaviorIndex != 0;
@@ -792,6 +809,31 @@ void LinkedParticlesWorkspace::moveRow(int d) {
     do { row = (row + d + count) % count; } while (!available(row));
 }
 void LinkedParticlesWorkspace::back(WorkspaceServices & s) {
+    if (active() && suspensionPage()) {
+        panel = true;
+        if (page == Page::LegMapping) {
+            suspensionDraft = mappingBackup;
+            suspensionDirty = mappingWasDirty;
+            strokeCm = 0;
+            page = Page::Suspension;
+            row = available(mappingReturn) ? mappingReturn : 0;
+            sampleSuspension();
+            return;
+        }
+        if (suspensionDirty && pending != PendingAction::DiscardSuspension) {
+            pending = PendingAction::DiscardSuspension;
+            status = "Q again: discard suspension draft    [11]: commit";
+            return;
+        }
+        pending = PendingAction::None;
+        resetPose();
+        page = Page::Skeleton;
+        arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION);
+        row = SuspensionRow;
+        picked = panel = false;
+        camera(s);
+        return;
+    }
     if (page == Page::StatePose && pending == PendingAction::DiscardPose) {
         pending = PendingAction::None;
         poseDraft = behaviors[behaviorIndex].pose;
@@ -1480,6 +1522,99 @@ void LinkedParticlesWorkspace::adjustSub(int d) {
     pose = vitru::clampSubLinkPreviewPose(def, pose);
 }
 
+void LinkedParticlesWorkspace::sampleSuspension() {
+    applyPose(0);
+    actualStroke = compressLegs(states, suspensionDraft, legMask, strokeCm * .01,
+        vitru::LinkedSandbox::metersPerUnit * arbiter->sandboxScale());
+}
+
+void LinkedParticlesWorkspace::tuneSuspension(int d) {
+    const bool mapping = page == Page::LegMapping;
+    const int first = legMask == 2 ? 1 : 0;
+    auto value = suspensionDraft[first];
+    if (row == (mapping ? 0 : 1)) {
+        legMask = 1 + (legMask - 1 + d + 3) % 3;
+        strokeCm = 0;
+    }
+    else if (mapping && row == 8) {
+        strokeCm = std::clamp(strokeCm + d * 5, 0, 150);
+    }
+    else {
+        using Mode = vitru::SuspensionMode;
+        if (mapping) {
+            if (row == 5) value.reverse = !value.reverse;
+            else if (row == 6 || row == 7)
+                value.kneeAPercent = std::clamp(value.kneeAPercent + (row == 6 ? d : -d) * 5, 0, 100);
+            else return;
+        }
+        else switch (row) {
+        case 0: value.mode = Mode((int(value.mode) + d + 4) % 4); break;
+        case 2: value.stiffnessKNm = std::clamp(value.stiffnessKNm + d * 50, 500, 5000); break;
+        case 3: value.dampingPercent = std::clamp(value.dampingPercent + d * 5, 10, 150); break;
+        case 4: value.travelCm = std::clamp(value.travelCm + d * 5, 10, 150); break;
+        case 5: value.plant = !value.plant; break;
+        case 6: value.level = !value.level; break;
+        case 7: value.ankle = !value.ankle; break;
+        default: return;
+        }
+        // BOTH links only the field being edited. Keep independent tuning elsewhere.
+        for (int i = 0; i < 2; ++i) if (legMask & (1 << i)) {
+            auto& l = suspensionDraft[i];
+            if (mapping) {
+                if (row == 5) l.reverse = value.reverse;
+                else l.kneeAPercent = value.kneeAPercent;
+            }
+            else switch (row) {
+            case 0: l.mode = value.mode; break;
+            case 2: l.stiffnessKNm = value.stiffnessKNm; break;
+            case 3: l.dampingPercent = value.dampingPercent; break;
+            case 4: l.travelCm = value.travelCm; break;
+            case 5: l.plant = value.plant; break;
+            case 6: l.level = value.level; break;
+            case 7: l.ankle = value.ankle; break;
+            }
+        }
+        suspensionDirty = true;
+    }
+    sampleSuspension();
+}
+
+void LinkedParticlesWorkspace::suspensionCommand(WorkspaceServices& s) {
+    if (page == Page::LegMapping) {
+        if (row == 9) {
+            page = Page::Suspension;
+            row = available(mappingReturn) ? mappingReturn : 0;
+            strokeCm = 0;
+            sampleSuspension();
+            status = "Mapping applied to draft. [11] commits suspension.";
+        }
+        else if (row == 10) back(s);
+        else if (row == 8) { strokeCm = 0; sampleSuspension(); }
+        else tuneSuspension(1);
+    }
+    else if (row == 8 || row == 9) {
+        mappingBackup = suspensionDraft;
+        mappingWasDirty = suspensionDirty;
+        mappingReturn = row;
+        page = Page::LegMapping;
+        row = mappingReturn == 9 ? 8 : 0;
+        strokeCm = row == 8 ? 10 : 0;
+        sampleSuspension();
+    }
+    else if (row == 10) {
+        if (suspensionDirty) {
+            suspension = suspensionDraft;
+            suspensionAuthored = true;
+            suspensionDirty = false;
+            markDraft();
+            status = "Suspension committed. Save project to keep changes.";
+        }
+        else status = "No pending suspension changes";
+    }
+    else if (row == 11) back(s);
+    else tuneSuspension(1);
+}
+
 void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
     if (!available(row)) return;
 
@@ -1509,6 +1644,7 @@ void LinkedParticlesWorkspace::adjust(int d, WorkspaceServices & s) {
             selected = attachedNode(d);
         }
     }
+    else if (suspensionPage()) tuneSuspension(d);
     else if (page == Page::Cases) adjustCase(d);
     else if (page == Page::StateManager) {
         if (row == 0) {
@@ -1589,6 +1725,20 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
             camera(s);
         }
+        else if (row == SuspensionRow) {
+            arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
+            damage = {};
+            page = Page::Suspension;
+            suspensionDraft = suspension;
+            suspensionDirty = false;
+            legMask = 3;
+            strokeCm = row = 0;
+            armed = false;
+            panel = picked = true;
+            targets = {};
+            sampleSuspension();
+            camera(s);
+        }
         else if (row == BehaviorRow) {
             arbiter->setApplicationLayer(Layer::ACTIVE_WORKSPACE);
             resetPose();
@@ -1626,6 +1776,7 @@ void LinkedParticlesWorkspace::advance(WorkspaceServices & s) {
             arbiter->setApplicationLayer(Layer::WORKSPACE_CONFIGURATION); break;
         }
     }
+    else if (suspensionPage()) suspensionCommand(s);
     else if (page == Page::StateManager) manageState(s);
     else if (page == Page::StatePose) poseCommand(s);
     else if (page == Page::Tracking) {
@@ -1732,6 +1883,8 @@ bool LinkedParticlesWorkspace::allowsInputRepeat(const WorkspaceInputEvent & e) 
         ((arbiter->isWorkspaceConfiguration() && (row == ZPositionRow || row == YPositionRow)) ||
             (active() && panel && (page == Page::Skeleton ? row == RadiusRow :
                 page == Page::Cases ? row >= 3 && row <= 8 :
+                page == Page::Suspension ? row >= 2 && row <= 4 :
+                page == Page::LegMapping ? row >= 6 && row <= 8 :
                 page == Page::StateManager ? false :
                 page == Page::Tracking ? row <= 4 || row == 7 || row == 8 :
                 page == Page::StatePose ? (row == 1 && (jogging || nodes[selected].offset.kind == JointKind3D::Prismatic)) ||
@@ -1760,18 +1913,40 @@ bool LinkedParticlesWorkspace::handleInput(const WorkspaceInputEvent & e, Worksp
         }
         else if (a == Action::Toggle) panel = !panel;
         else if (a == Action::Previous || a == Action::Next) {
-            if (panel) row = 1 - row; // Skip all four locked commands.
+            if (panel) {
+                if (suspensionEnabled() && !sandbox->running) {
+                    const int index = row == 6 ? 2 : row;
+                    const int next = (index + (a == Action::Next ? 1 : 2)) % 3;
+                    row = next == 2 ? 6 : next;
+                }
+                else row = 1 - row;
+            }
         }
         else if (a == Action::Option0) {
-            sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro, sandbox->preset, sandbox->uniformScale);
+            sandbox->spawn(*this, 2 * sandbox->halfBox, !sandbox->gyro, sandbox->preset, sandbox->uniformScale, sandbox->compression);
         }
         else if (a == Action::Activate || a == Action::Decrease || a == Action::Increase) {
             if (panel && row == 0) {
                 // Always compare presets from the same height, at rest and paused.
                 const int direction = a == Action::Decrease ? -1 : 1;
-                sandbox->spawn(*this, 2 * sandbox->halfBox, sandbox->gyro, sandbox->preset + direction, sandbox->uniformScale);
+                sandbox->spawn(*this, 2 * sandbox->halfBox, sandbox->gyro, sandbox->preset + direction, sandbox->uniformScale, sandbox->compression);
             }
-            else sandbox->running = !sandbox->running;
+            else if (panel && row == 6) {
+                // A manual stroke is a new paused drop. Never change geometry mid-step.
+                const double request = a == Action::Activate ? 0. :
+                    (std::max)(0., sandbox->compression + (a == Action::Increase ? .05 : -.05));
+                vitru::LinkedSandbox trial;
+                if (trial.spawn(*this, 2*sandbox->halfBox, sandbox->gyro, sandbox->preset,
+                        sandbox->uniformScale, request)) {
+                    status = trial.compression + .0001 < request ? "IK / TRAVEL LIMIT" : "";
+                    *sandbox = std::move(trial);
+                }
+                else status = "OUTSIDE BOX";
+            }
+            else {
+                if (row == 6) row = 1;
+                sandbox->running = !sandbox->running;
+            }
         }
         else return false; // Camera owns orbit and zoom.
         return true;
@@ -1869,10 +2044,16 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
     const float box = static_cast<float>(renderer.getSimBoxSize());
     // Same slice spacing as EuclidRenderer::workplaneZ, regardless of grid preset.
     const bool dropping = active() && page == Page::Sandbox;
-    const vec3 origin = dropping ? vec3(0) : vec3(0, height * box / 128.f, slice * box / 128.f);
+    vec3 origin = dropping ? vec3(0) : vec3(0, height * box / 128.f, slice * box / 128.f);
     const bool setup = arbiter->isWorkspaceConfiguration();
     const auto& idle = tracking();
-    const bool playing = dropping || (!setup && page == Page::StatePreview && aim.running);
+    // In a bilateral test lower the root as the legs shorten. A single-leg
+    // test retracts that leg with the other foot holding its reference height.
+    if (!setup && suspensionPage() && legMask == 3 &&
+        suspensionDraft[0].mode != vitru::SuspensionMode::Off &&
+        suspensionDraft[1].mode != vitru::SuspensionMode::Off)
+        origin.y -= float(actualStroke / (vitru::LinkedSandbox::metersPerUnit * arbiter->sandboxScale()));
+    const bool playing = dropping || (!setup && (suspensionPage() || (page == Page::StatePreview && aim.running)));
     const bool cockpit = playing && aim.cockpit;
     // Layer 2 previews the authored assembly at its XY workplane placement.
     // Temporary articulation, uncommitted joint edits and test damage stay in Layer 3.
@@ -2046,7 +2227,7 @@ void LinkedParticlesWorkspace::render(const WorkspaceFrameContext & frame, Works
                 if (contact.normal.y > 0) glVertex3dv(value_ptr(sandbox->center + contact.arm));
             glEnd();
         }
-        else if (playing) drawReticle(w,h);
+        else if (page == Page::StatePreview) drawReticle(w,h);
         // Keep the workplane preview clean: no selection rings, joint guides,
         // collision proxies, emitter handles, diagnostics or picking targets.
         targets = {};
@@ -2295,6 +2476,8 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
         add("CLEAR LOADED ASSET", attached < 0 ? "NONE" : nodes[attached].name);
         section("Asset Configuration:");
         add("MULTIBODY MESH / ARTICULATION", progress.multibody ? "READY" : "WIP");
+        add("LINKED_PARTICLE SUSPENSION", available(SuspensionRow) ? name() :
+            skeletonType() == vitru::LinkedSkeleton::FrameZ50 ? "NEEDS [5]" : "N/A");
         add("BEHAVIOR / FSM / ANIMATION", available(BehaviorRow) ?
             (behaviors.size() > 1 ? to_string(behaviors.size()) + " STATES" :
                 tracking().authored ? "IDLE WIP" : "IDLE PREVIEW") : "NEEDS HEAD");
@@ -2405,6 +2588,87 @@ WorkspacePresentation LinkedParticlesWorkspace::buildPresentation() const {
                 list.rows.push_back({ label, "LOCKED", false, false });
             section("Projectile Analysis:");
             list.rows.push_back({ "[6]: FIRE PROJECTILE", "LOCKED", false, false });
+            if (suspensionEnabled()) {
+                section("Suspension / fixed pose");
+                list.rows.push_back({ "[7]: MANUAL COMPRESSION", reading(test.compression) + " m" +
+                    (test.running ? " / PAUSE TO EDIT" : ""), !test.running, row == 6 });
+                if (row == 6) {
+                    p.footerLine1 = "A/D: 5 cm    E: Reset stroke    Editing restarts drop paused";
+                    hud.helpLine = "Manual IK only    " + status;
+                }
+            }
+        }
+        else if (suspensionPage()) {
+            const bool mapping = page == Page::LegMapping;
+            const auto& l = suspensionDraft[legMask == 2 ? 1 : 0];
+            const auto& r = suspensionDraft[legMask == 1 ? 0 : 1];
+            auto field = [](const string& a, const string& b) { return a == b ? a : string("MIXED"); };
+            auto toggle = [&](bool a, bool b) { return field(a ? "ON" : "OFF", b ? "ON" : "OFF"); };
+            const char* sides[] = { "", "LEFT", "RIGHT", "BOTH" };
+            const char* types[] = { "OFF", "PASSIVE", "ACTIVE", "HYBRID" };
+            const string side = sides[legMask];
+            p.panelContextLine = string(name()) + (mapping ? " - LEG ARTICULATION" : " - BIPEDAL SUSPENSION");
+            if (status.empty()) hud.objectLine = side + "    IDLE + manual IK    " +
+                (suspensionDirty ? "* Draft" : suspensionAuthored ? "Configured" : "Default");
+            p.footerLine1 = "W/S: Select    A/D: Adjust    E: Activate    TAB: Hide    Q: Back";
+            hud.helpLine = panel ? p.footerLine1 : "TAB: Show panel    Q: Back";
+            if (mapping) {
+                list.heading = "FRAME_Z50 pivots / local X";
+                add("SELECT LEG", side);
+                add("HIP JOINT", "THIGH");
+                add("KNEE A", "KNEE SERVO");
+                add("KNEE B", "SHIN");
+                add("ANKLE", "FOOT");
+                section("Inverse kinematics");
+                add("KNEE BEND", field(l.reverse ? "REVERSE" : "FORWARD", r.reverse ? "REVERSE" : "FORWARD"));
+                add("KNEE A CONTRIBUTION", field(to_string(l.kneeAPercent)+"%",to_string(r.kneeAPercent)+"%"));
+                add("KNEE B CONTRIBUTION", field(to_string(100-l.kneeAPercent)+"%",to_string(100-r.kneeAPercent)+"%"));
+                add("PREVIEW COMPRESSION", reading(actualStroke*100) + " / " + to_string(strokeCm) + " cm");
+                section("Suspension draft");
+                add("APPLY ARTICULATION");
+                add("BACK / CANCEL ARTICULATION");
+                p.footerLine2 = "Actual / requested    A/D: 5 cm    E: Reset stroke    [10]: Apply to draft";
+                const int hip = legMask == 2 ? Z50RightThigh : Z50LeftThigh;
+                auto deg = [&](int i) { return reading(angle(hip+i,0)); };
+                hud.inlineDetails = {
+                    string(hip == Z50RightThigh ? "RIGHT" : "LEFT") + "    X angles (deg)",
+                    "Hip " + deg(0) + "    Ankle " + deg(3),
+                    "Knee A " + deg(1) + "    Knee B " + deg(2),
+                    l.mode == vitru::SuspensionMode::Off && r.mode == vitru::SuspensionMode::Off ?
+                        "Suspension OFF" : actualStroke*100 + .01 < strokeCm ?
+                        "LIMIT: check X axes, bend and travel" : "Scale " + reading(arbiter->sandboxScale()) + "x"
+                };
+            }
+            else {
+                list.heading = "Suspension configuration";
+                add("SUSPENSION TYPE", field(types[int(l.mode)], types[int(r.mode)]));
+                add("SELECT LEG", side);
+                section("Mechanical properties");
+                add("SPRING STIFFNESS", field(to_string(l.stiffnessKNm)+" kN/m",to_string(r.stiffnessKNm)+" kN/m"));
+                add("DAMPING RATIO", field(reading(.01*l.dampingPercent),reading(.01*r.dampingPercent)));
+                add("MAX COMPRESSION", field(to_string(l.travelCm)+" cm",to_string(r.travelCm)+" cm"));
+                section("Active stabilization / tuning only");
+                add("FOOT PLANTING", toggle(l.plant,r.plant));
+                add("AUTO LEVEL PELVIS", toggle(l.level,r.level));
+                add("ANKLE COMPENSATION", toggle(l.ankle,r.ankle));
+                section("Articulation and project");
+                add("CONFIGURE LEG ARTICULATION");
+                add("PREVIEW SUSPENSION");
+                add("COMMIT SUSPENSION");
+                add("RETURN TO CONFIGURATION");
+                p.footerLine2 = "Manual IK only    [11]: Commit    Layer 2 [3]: Save project";
+                double kg = 0;
+                for (const auto& n : nodes) if (n.enabled) kg += n.mass;
+                const double load = .5*kg*9.80665;
+                auto sag = [&](const vitru::LegSuspension& x) {
+                    return x.mode == vitru::SuspensionMode::Passive || x.mode == vitru::SuspensionMode::Hybrid ?
+                        reading(load / (10.*x.stiffnessKNm)) + " cm" : string("--");
+                };
+                hud.inlineDetails = { "Earth estimate / equal support",
+                    "Per leg " + reading(load/1000.) + " kN",
+                    "Static sag L " + sag(suspensionDraft[0]) + "   R " + sag(suspensionDraft[1]),
+                    "Spring dynamics pending" };
+            }
         }
         else if (page == Page::StateManager) {
             p.panelContextLine = string(name()) + " - FSM STATE MANAGER";

@@ -9,7 +9,8 @@
 
 namespace vitru {
 
-// Rest-pose compound body. No editor state, self contacts or persistent changes.
+// A pose-resolved compound body. Rebuild all colliders and inertia for manual
+// suspension tests. Contact-driven articulation is not part of this solver.
 // All positions are in grid units. Gravity presets use m/s^2.
 struct LinkedSandbox {
     using V = glm::dvec3;
@@ -60,10 +61,10 @@ struct LinkedSandbox {
 
     static V vectorOf(float3 p) { return V(p.x, p.y, p.z); }
 
-    double uniformScale = 1.0;
+    double uniformScale = 1.0, compression = 0;
 
     bool spawn(const LinkedParticleAsset& asset, double boxSize, bool stabilize = true,
-        int environment = 0, double instanceScale = 1.0) {
+        int environment = 0, double instanceScale = 1.0, double strokeMeters = 0) {
         *this = LinkedSandbox{};
         if (!(instanceScale > 0) || !std::isfinite(instanceScale)) return false;
         uniformScale = instanceScale;
@@ -71,7 +72,9 @@ struct LinkedSandbox {
         const int count = static_cast<int>(presets.size());
         preset = (environment % count + count) % count;
         halfBox = boxSize * .5;
-        const auto poses = asset.evaluate(make_float3(0.f), asset.jointPose(asset.behaviors.front().pose));
+        LinkedParticleAsset::States joints;
+        compression = asset.compressLegs(joints, asset.suspension, 3, strokeMeters, metersPerUnit * uniformScale);
+        const auto poses = asset.evaluate(make_float3(0.f), joints);
         double mass = 0;
         for (int i = 0; i < asset.nodeCount(); ++i) {
             const auto& node = asset.nodes[i];

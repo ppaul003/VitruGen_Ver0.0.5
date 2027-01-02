@@ -40,12 +40,12 @@ public:
 
 private:
     using DisplayMode = vitru::LinkedDisplay;
-    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, StateManager, StatePose, Tracking, Transitions, StatePreview, Sandbox };
+    enum class Page { Skeleton, Joint, Mesh, Configure, Preview, Physics, SubLink, Diagnostics, Damage, Cases, StateManager, StatePose, Tracking, Transitions, StatePreview, Suspension, LegMapping, Sandbox };
     enum ConfigurationRow {
         ZPositionRow, YPositionRow, SaveProjectRow, ClearAssetRow, MultibodyRow,
-        BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
+        SuspensionRow, BehaviorRow, EquipmentRow, OperatorRow, SandboxRow, ConfigurationRowCount
     };
-    enum class PendingAction { None, ReplaceDraft, Clear, DeleteState, ResetPose, DiscardPose };
+    enum class PendingAction { None, ReplaceDraft, Clear, DeleteState, ResetPose, DiscardPose, DiscardSuspension };
     enum SkeletonRow {
         SelectParticleRow, LoadMeshRow, ClearMeshRow,
         RadiusRow, DisplayModeRow, CageRow, ChildNodeRow, PhysicsRow, PreviewRow, ReturnRow, SkeletonRowCount
@@ -57,6 +57,14 @@ private:
     static constexpr float kParticleRadiusDefault = 0.5f * (kParticleRadiusMin + kParticleRadiusMax);
     static constexpr float kParticleRadiusStep = (kParticleRadiusMax - kParticleRadiusMin) / 16.0f;
     std::unique_ptr<vitru::LinkedSandbox> sandbox;
+    vitru::LegPair suspensionDraft{}, mappingBackup{};
+    int legMask = 3, strokeCm = 0, mappingReturn = 8;
+    double actualStroke = 0;
+    bool suspensionDirty = false, mappingWasDirty = false;
+    bool suspensionPage() const { return page == Page::Suspension || page == Page::LegMapping; }
+    void sampleSuspension();
+    void tuneSuspension(int direction);
+    void suspensionCommand(WorkspaceServices&);
     struct Visual;
     using VisualSet = std::array<std::array<std::unique_ptr<Visual>, vitru::handCases>, MaxNodes>;
     VisualSet visuals{};
